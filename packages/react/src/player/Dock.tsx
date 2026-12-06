@@ -28,15 +28,21 @@ const SURFACE = {
  *
  * The bordered surface never clips, so `edge` (light drawn in the border itself) can sit on the border; an inner
  * wrapper clips the contents while the height glides.
+ *
+ * Focus the leaving contents hold moves into the entering ones (see `Swap`); `claimRoot` lets them take it from the
+ * bare player root too.
  */
 export function Dock({
   shape,
   contentKey,
+  claimRoot = false,
   edge,
   children,
 }: {
   readonly shape: DockShape;
   readonly contentKey: string;
+  /** Whether content swapping in takes focus from the bare player root as well as from the leaving content. */
+  readonly claimRoot?: boolean;
   /** Rendered as a direct child of the bordered surface, outside the clipping wrapper. */
   readonly edge?: ReactNode;
   readonly children: ReactNode;
@@ -63,7 +69,9 @@ export function Dock({
           className="pointer-events-none absolute inset-x-12 top-0 z-10 h-px bg-linear-to-r from-transparent via-cyan/80 to-transparent"
         />
         <div ref={inner} className="relative">
-          <Swap contentKey={contentKey}>{children}</Swap>
+          <Swap contentKey={contentKey} claimRoot={claimRoot}>
+            {children}
+          </Swap>
         </div>
       </div>
     </motion.div>

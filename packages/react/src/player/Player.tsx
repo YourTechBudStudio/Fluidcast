@@ -30,6 +30,7 @@ import {
   DURATION,
   EASE_EXPO,
   typingTarget,
+  useMedia,
   usePlayerInstance,
   useReducedMotion,
   useRootKeydown,
@@ -86,6 +87,10 @@ export function Player() {
   const transcriptOpen = layer === 'transcript';
   const workersOpen = layer === 'workers';
   const stageOpen = layer === 'stage';
+  // An open question needs the user, so it takes focus from the bare root too, the host having handed the player its
+  // keys. Not under a coarse pointer: focusing a text box there raises the on-screen keyboard over the question.
+  const coarsePointer = useMedia('(pointer: coarse)');
+  const claimForAsk = ask?.mode === 'open' && !coarsePointer;
 
   // Layer switching. Focus moves only when the focused element is inside the layer being hidden (it becomes inert):
   // to the shown layer's heading, or to the stage. The Worker close button returns focus to the top-bar Worker button.
@@ -347,6 +352,7 @@ export function Player() {
           <Dock
             shape={ask ? 'ask' : 'composer'}
             contentKey={ask ? `ask-${askHandle(ask)}` : 'composer'}
+            claimRoot={claimForAsk}
             edge={
               <WorkerGlow
                 worker={worker}
