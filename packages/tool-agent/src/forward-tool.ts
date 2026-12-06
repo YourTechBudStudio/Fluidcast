@@ -16,17 +16,24 @@ import {
   type WorkerSummary,
 } from './schema.ts';
 import { makeWorkerSession } from './session.ts';
-import type { WorkerSetupError, WorkerType } from './worker.ts';
+import type { Worker } from './worker.ts';
+
+const defaultContinuePrompt = 'Walk me through your last answer.';
+const defaultContinueLabel = 'Your last answer in this session';
 
 export interface ForwardAgentToolOptions {
-  /** The worker that does the thinking and the work, such as `claudeWorker(…)`. */
-  readonly worker: WorkerType;
+  /** The live, host-owned worker that does the thinking and the work. */
+  readonly worker: Worker;
   /**
-   * An existing session to resume as the worker, such as a fork of a recorded Claude Code session:
-   * its history opens the transcript, and its first forward resumes it in its recorded directory.
-   * No worker connects until then. Absent: a new session.
+   * User message used when automatically starting on an idle worker with a last answer or a busy
+   * mid-turn worker. Defaults to `'Walk me through your last answer.'`.
    */
-  readonly session?: { readonly sessionId: string };
+  readonly continuePrompt?: string;
+  /**
+   * Label for the preloaded `forward_agent` call on idle continuation or mid-turn attach.
+   * Defaults to `'Your last answer in this session'`.
+   */
+  readonly continueLabel?: string;
   /**
    * Progress snapshots while the worker is busy: when to write one (default
    * `defaultProgressSchedule`) and the writer's system prompt (default `defaultProgressPrompt`; a
@@ -52,30 +59,23 @@ export interface WorkerHandle {
   /** The worker's transcript: a snapshot, then appended entries. */
   readonly transcript: Stream.Stream<TranscriptMessage>;
   /**
-   * Completes once, with the fault, when the worker's single connection ends; never otherwise. A
-   * turn that fails without ending the connection is not a fault. Unlike the tool's `faults`, it
-   * also reports a fault that ended an open forward, so a host (e.g. one that instruments its
-   * worker per invocation) can tell when the worker is gone.
+   * Completes once, with the fault, when the worker's stream or send faults; never otherwise. A
+   * turn that fails without faulting the worker is not a fault. Unlike the tool's `faults`, it
+   * also reports a fault that ended an open forward, so a host can tell when the worker failed.
    */
   readonly fault: Effect.Effect<ToolFault>;
   /**
-   * The native session ID the worker knows now: the resumed one, or the one `SessionStarted`
-   * reported; `null` before either. A plain read, so a host can read the final ID after the worker's
-   * scope has closed, which `status` cannot give.
+   * The native session ID the worker knows now: the snapshot's ID, or the one `SessionStarted`
+   * reported; `null` before either. A plain read, so a host can read the final ID after the
+   * session's scope has closed, which `status` cannot give.
    */
   readonly sessionId: Effect.Effect<string | null>;
   /**
-   * The skills in the worker's directory (a preloaded session's recorded one, else the worker
-   * type's `cwd`), for suggestions. Listed on the first read and kept for the session, a failure
-   * included: a skill added later appears in the next session. An interrupted read is not kept.
+   * The worker's skills, for suggestions. Listed on the first read and kept for the session, a
+   * failure included: a skill added later appears in the next session. An interrupted read is not
+   * kept.
    */
   readonly skills: Effect.Effect<ReadonlyArray<Skill>, SkillsUnavailable>;
-  /**
-   * The resumed session's last answer, read from its main agent when it was attached: what a host
-   * preloads as the session's latest reply. `undefined` for a new session or one with no answer.
-   * Optional, so a handle written before it was added (a test double) still compiles.
-   */
-  readonly lastAnswer?: string | undefined;
 }
 
 export interface ForwardAgentTool {
@@ -107,18 +107,22 @@ export const forwardAgentDefinition: ToolDefinition<ForwardInput, ForwardResult>
 };
 
 /**
- * The Forward Agent tool: one worker (the agent) behind one model-facing `forward_agent` action
- * with no fields. Its resources live in the current scope, which must outlive the Harness session
- * (acquire it first). The Harness's `SummaryModel` writes progress snapshots when it is provided,
- * else the `LanguageModel`. A call starts an episode for history summaries.
+ * The Forward Agent tool: one host-owned worker (the agent) behind one model-facing `forward_agent`
+ * action with no fields. Immediately attaches to `worker.observe` in the current scope (which must
+ * outlive the Harness session: acquire it first) and derives `tool.initialStart` from the worker's
+ * initial `WorkerSnapshot`. The Harness session must not also set `SessionConfig.start`, because
+ * overriding `tool.initialStart` on a busy attach would leave the pre-opened execution unknown to
+ * the Harness. The Harness's `SummaryModel` writes progress snapshots when it is provided, else the
+ * `LanguageModel`. A call starts an episode for history summaries.
  */
 export const forwardAgentTool = (
   options: ForwardAgentToolOptions,
-): Effect.Effect<ForwardAgentTool, WorkerSetupError, LanguageModel.LanguageModel | Scope.Scope> =>
+): Effect.Effect<ForwardAgentTool, ToolFault, LanguageModel.LanguageModel | Scope.Scope> =>
   Effect.gen(function* () {
     const session = yield* makeWorkerSession({
-      type: options.worker,
-      sessionId: options.session?.sessionId,
+      worker: options.worker,
+      continuePrompt: options.continuePrompt ?? defaultContinuePrompt,
+      continueLabel: options.continueLabel ?? defaultContinueLabel,
       hook:
         options.hook ?? ((handoff) => ({ prompt: handoff.rendered, modifiers: handoff.modifiers })),
       schedule: options.progress?.schedule ?? defaultProgressSchedule,
@@ -128,6 +132,7 @@ export const forwardAgentTool = (
     const tool: Tool<ForwardInput, ForwardResult> = {
       ...forwardAgentDefinition,
       policy: { blocking: false, response: 'all', replay: false, startsEpisode: true },
+      ...(session.initialStart === undefined ? {} : { initialStart: session.initialStart }),
       assign: session.assign,
       context: session.context,
       faults: session.faults,
@@ -141,7 +146,6 @@ export const forwardAgentTool = (
         fault: session.fault,
         sessionId: session.sessionId,
         skills: session.skills,
-        lastAnswer: session.lastAnswer,
       },
     };
   });

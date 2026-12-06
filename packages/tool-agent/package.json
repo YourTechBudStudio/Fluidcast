@@ -22,14 +22,6 @@
     "./schema": {
       "types": "./dist/schema.d.ts",
       "default": "./dist/schema.js"
-    },
-    "./claude": {
-      "types": "./dist/claude/index.d.ts",
-      "default": "./dist/claude/index.js"
-    },
-    "./codex": {
-      "types": "./dist/codex/index.d.ts",
-      "default": "./dist/codex/index.js"
     }
   },
   "publishConfig": {
@@ -46,9 +38,6 @@
     "typecheck": "tsc --project tsconfig.json"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "catalog:",
-    "@anthropic-ai/sdk": "catalog:",
-    "@modelcontextprotocol/sdk": "catalog:",
     "@types/node": "catalog:",
     "@yourtechbudstudio/fluidcast-core": "workspace:*",
     "@yourtechbudstudio/fluidcast-harness": "workspace:*",
@@ -58,20 +47,13 @@
     "effect": "catalog:",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
-    "typescript": "catalog:",
-    "zod": "catalog:"
+    "typescript": "catalog:"
   },
   "peerDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "catalog:",
     "@yourtechbudstudio/fluidcast-core": "workspace:~",
     "@yourtechbudstudio/fluidcast-harness": "workspace:~",
     "@yourtechbudstudio/fluidcast-tool-ask": "workspace:~",
     "@yourtechbudstudio/fluidcast-tool-show": "workspace:~",
     "effect": "catalog:"
-  },
-  "peerDependenciesMeta": {
-    "@anthropic-ai/claude-agent-sdk": {
-      "optional": true
-    }
   }
 }

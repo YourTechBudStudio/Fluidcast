@@ -15,11 +15,11 @@ export {
 } from './handoff.ts';
 export { defaultProgressPrompt, defaultProgressSchedule } from './progress.ts';
 export {
-  WorkerSetupError,
-  type Attached,
-  type AttachedEntry,
+  type Worker,
+  type WorkerEntry,
   type WorkerEvent,
   type WorkerMessage,
-  type WorkerType,
+  type WorkerObservation,
+  type WorkerSnapshot,
 } from './worker.ts';
 export * from './schema.ts';

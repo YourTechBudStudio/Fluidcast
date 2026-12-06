@@ -634,15 +634,6 @@ importers:
 
   packages/tool-agent:
     devDependencies:
-      '@anthropic-ai/claude-agent-sdk':
-        specifier: 'catalog:'
-        version: 0.3.283(@anthropic-ai/sdk@0.127.0(zod@4.6.5))(@modelcontextprotocol/sdk@1.32.1(zod@4.6.5))(zod@4.6.5)
-      '@anthropic-ai/sdk':
-        specifier: 'catalog:'
-        version: 0.127.0(zod@4.6.5)
-      '@modelcontextprotocol/sdk':
-        specifier: 'catalog:'
-        version: 1.32.1(zod@4.6.5)
       '@types/node':
         specifier: 'catalog:'
         version: 26.4.1
@@ -673,9 +664,6 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
-      zod:
-        specifier: 'catalog:'
-        version: 4.6.5
 
   packages/tool-ask:
     devDependencies:

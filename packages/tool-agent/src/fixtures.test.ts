@@ -11,15 +11,8 @@ import {
   type SessionState,
 } from '@yourtechbudstudio/fluidcast-harness/protocol';
 
-import type { Modifier } from './schema.ts';
 import { forwardToolName } from './schema.ts';
-import {
-  WorkerSetupError,
-  type Attached,
-  type WorkerEvent,
-  type WorkerMessage,
-  type WorkerType,
-} from './worker.ts';
+import type { Worker, WorkerMessage, WorkerObservation, WorkerSnapshot } from './worker.ts';
 
 type Draft<A> = A extends Action ? Omit<A, 'id'> : never;
 
@@ -74,69 +67,92 @@ export const result = (handles: ReadonlyArray<string>, tool: string, value: unkn
 export const errored = (handles: ReadonlyArray<string>, tool: string, message: string) =>
   ({ type: 'tool_errored', handles, tool, message }) as Draft<Action>;
 
-// A fake worker type: each connection records the messages it reads and emits the events the test
-// pushes. Nothing is spawned.
+// A fake live, host-owned worker: emits an initial `WorkerSnapshot` on `observe`, followed by
+// whatever live events the test pushes. Unsubscribing sets `detached` without ending the worker.
 
-export interface FakeConnection {
-  readonly worker: { readonly cwd: string; readonly resume: string | undefined };
-  /** Messages the worker has read, in order. */
-  readonly received: Effect.Effect<ReadonlyArray<WorkerMessage>>;
-  readonly emit: (...events: ReadonlyArray<WorkerEvent>) => Effect.Effect<void>;
-  readonly fail: (fault: ToolFault) => Effect.Effect<void>;
-  readonly end: Effect.Effect<void>;
-  /** Whether the connection's finalizer ran (the process was closed). */
-  readonly closed: Effect.Effect<boolean>;
+export interface FakeWorkerOptions {
+  readonly snapshot?: Partial<Omit<WorkerSnapshot, '_tag'>>;
+  /** Events queued immediately after the initial `Snapshot` (before `forwardAgentTool` returns). */
+  readonly initialEvents?: ReadonlyArray<WorkerObservation>;
+  /**
+   * Whether `send` automatically emits a normalized `prompt` `Entry` on `observe` (default `true`,
+   * matching the host contract).
+   */
+  readonly emitPromptOnSend?: boolean;
+  /** Custom `send` handler (e.g. to simulate a `ToolFault`). */
+  readonly send?: (message: WorkerMessage) => Effect.Effect<void, ToolFault>;
+  /** Custom `observe` stream (e.g. to simulate a pre-snapshot failure or protocol error). */
+  readonly observe?: Stream.Stream<WorkerObservation, ToolFault>;
+  /** Default: no skills. */
+  readonly skills?: Worker['skills'];
 }
 
-export const fakeWorkerType = (
-  options: {
-    readonly cwd?: string;
-    readonly composeMessage?: (prompt: string, modifiers: ReadonlyArray<Modifier>) => string;
-    readonly sessions?: Readonly<Record<string, Attached>>;
-    /** Default: no skills. */
-    readonly listSkills?: WorkerType['listSkills'];
-  } = {},
-) =>
+export const fakeWorker = (options: FakeWorkerOptions = {}) =>
   Effect.gen(function* () {
-    const connections = yield* Ref.make<ReadonlyArray<FakeConnection>>([]);
-    const type: WorkerType = {
-      cwd: options.cwd ?? '/work',
-      composeMessage: options.composeMessage ?? ((prompt) => prompt),
-      attach: (sessionId) => {
-        const session = options.sessions?.[sessionId];
-        return session === undefined
-          ? Effect.fail(new WorkerSetupError({ sessionId, reason: 'SessionNotFound' }))
-          : Effect.succeed(session);
-      },
-      listSkills: options.listSkills ?? (() => Effect.succeed([])),
-      connect: (worker, input) =>
-        Stream.unwrap(
-          Effect.gen(function* () {
-            const events = yield* Queue.unbounded<WorkerEvent, ToolFault | Cause.Done>();
-            const received = yield* Ref.make<ReadonlyArray<WorkerMessage>>([]);
-            const closed = yield* Ref.make(false);
-            yield* Effect.addFinalizer(() => Ref.set(closed, true));
-            yield* Effect.forkScoped(
-              Stream.runForEach(input, (message) =>
-                Ref.update(received, (all) => [...all, message]),
-              ),
-            );
-            yield* Ref.update(connections, (all) => [
-              ...all,
-              {
-                worker,
-                received: Ref.get(received),
-                emit: (...next) => Effect.asVoid(Queue.offerAll(events, next)),
-                fail: (fault) => Effect.asVoid(Queue.fail(events, fault)),
-                end: Effect.asVoid(Queue.end(events)),
-                closed: Ref.get(closed),
-              },
-            ]);
-            return Stream.fromQueue(events);
-          }),
-        ),
+    const queue = yield* Queue.unbounded<WorkerObservation, ToolFault | Cause.Done>();
+    const sent = yield* Ref.make<ReadonlyArray<WorkerMessage>>([]);
+    const subscriptions = yield* Ref.make(0);
+    const detached = yield* Ref.make(false);
+
+    const initialSnapshot: WorkerSnapshot = {
+      _tag: 'Snapshot',
+      sessionId: options.snapshot?.sessionId ?? null,
+      busy: options.snapshot?.busy ?? false,
+      backgroundTasks: options.snapshot?.backgroundTasks ?? 0,
+      history: options.snapshot?.history ?? [],
     };
-    return { type, connections: Ref.get(connections) };
+
+    const emit = (...events: ReadonlyArray<WorkerObservation>) =>
+      Effect.asVoid(Queue.offerAll(queue, events));
+
+    const defaultObserve: Stream.Stream<WorkerObservation, ToolFault> = Stream.unwrap(
+      Effect.gen(function* () {
+        yield* Ref.update(subscriptions, (count) => count + 1);
+        yield* Effect.addFinalizer(() => Ref.set(detached, true));
+        yield* Queue.offer(queue, initialSnapshot);
+        if (options.initialEvents !== undefined && options.initialEvents.length > 0) {
+          yield* Queue.offerAll(queue, options.initialEvents);
+        }
+        return Stream.fromQueue(queue);
+      }),
+    );
+
+    const defaultSend: Worker['send'] = (message) =>
+      Effect.gen(function* () {
+        yield* Ref.update(sent, (all) => [...all, message]);
+        if (options.emitPromptOnSend !== false) {
+          const text =
+            message.modifiers.length === 0
+              ? message.prompt
+              : `${message.modifiers.map((modifier) => `/${modifier.name}`).join(' ')} ${message.prompt}`;
+          yield* emit({
+            _tag: 'Entry',
+            entry: {
+              _tag: 'prompt',
+              parentToolUseId: null,
+              text,
+              isMeta: false,
+              id: message.id,
+            },
+          });
+        }
+      });
+
+    const worker: Worker = {
+      observe: options.observe ?? defaultObserve,
+      send: options.send ?? defaultSend,
+      skills: options.skills ?? Effect.succeed([]),
+    };
+
+    return {
+      worker,
+      sent: Ref.get(sent),
+      emit,
+      fail: (fault: ToolFault) => Effect.asVoid(Queue.fail(queue, fault)),
+      end: Effect.asVoid(Queue.end(queue)),
+      subscriptions: Ref.get(subscriptions),
+      detached: Ref.get(detached),
+    };
   });
 
 /** A progress model that always describes the same activity. */
