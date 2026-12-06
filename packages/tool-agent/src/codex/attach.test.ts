@@ -109,7 +109,6 @@ describe('attachWith', () => {
         assert.deepEqual(yield* attachWith(server.open)(main), {
           cwd: '/recorded',
           history: [],
-          lastAnswer: undefined,
         });
       }),
     ));

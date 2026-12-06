@@ -33,16 +33,18 @@ import type { Handoff } from './handoff.ts';
 import {
   forwardErrorMessage,
   WorkerSetupError,
+  type AttachedEntry,
   type TranscriptEntry,
   type TranscriptMessage,
   type WorkerSummary,
 } from './index.ts';
 
-const text = (value: string, parentToolUseId: string | null = null): TranscriptEntry => ({
-  _tag: 'text',
-  parentToolUseId,
-  text: value,
-});
+const text = (value: string, parentToolUseId: string | null = null) =>
+  ({
+    _tag: 'text',
+    parentToolUseId,
+    text: value,
+  }) as const;
 const turnEnd = (outcome = 'success'): TranscriptEntry => ({
   _tag: 'turnEnd',
   parentToolUseId: null,
@@ -757,13 +759,17 @@ describe('worker handle fault and session ID', () => {
 });
 
 describe('worker session preload', () => {
-  const history: ReadonlyArray<TranscriptEntry> = [
+  const history: ReadonlyArray<AttachedEntry> = [
+    { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'Earlier.', isMeta: false },
+    text('Earlier answer.'),
+  ];
+  const expectedTranscript: ReadonlyArray<TranscriptEntry> = [
     { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'Earlier.' },
     text('Earlier answer.'),
   ];
-  const sessions = { 'session-1': { cwd: '/elsewhere', history, lastAnswer: 'Done.' } };
+  const sessions = { 'session-1': { cwd: '/elsewhere', history } };
 
-  it('attaches a session: its history, directory and a resumed first message', () =>
+  it('attaches a session: its history, directory, last answer and a resumed first message', () =>
     run(
       Effect.gen(function* () {
         const ctx = yield* setup({ fake: { sessions }, session: { sessionId: 'session-1' } });
@@ -775,8 +781,11 @@ describe('worker session preload', () => {
           backgroundTasks: 0,
         });
         assert.equal(yield* ctx.context, undefined);
-        assert.deepEqual(yield* ctx.snapshot, { _tag: 'TranscriptSnapshot', entries: history });
-        assert.equal(ctx.worker.lastAnswer, 'Done.');
+        assert.deepEqual(yield* ctx.snapshot, {
+          _tag: 'TranscriptSnapshot',
+          entries: expectedTranscript,
+        });
+        assert.equal(ctx.worker.lastAnswer, 'Earlier answer.');
         assert.equal((yield* ctx.fake.connections).length, 0, 'nothing is spawned');
         yield* ctx.send('call_1');
         const open = yield* ctx.connection();
@@ -785,6 +794,79 @@ describe('worker session preload', () => {
         assert.ok(
           message!.text.startsWith('The user is talking with you through a voice conversation.'),
         );
+      }),
+    ));
+
+  it('excludes meta prompts from the transcript and does not let them cut off lastAnswer', () =>
+    run(
+      Effect.gen(function* () {
+        const withMeta: ReadonlyArray<AttachedEntry> = [
+          {
+            _tag: 'prompt',
+            parentToolUseId: null,
+            source: 'earlier',
+            text: 'First.',
+            isMeta: false,
+          },
+          text('Old answer.'),
+          {
+            _tag: 'prompt',
+            parentToolUseId: null,
+            source: 'earlier',
+            text: 'Second.',
+            isMeta: false,
+          },
+          text('Main part 1.'),
+          {
+            _tag: 'prompt',
+            parentToolUseId: 'call_a',
+            source: 'earlier',
+            text: 'Subagent prompt.',
+            isMeta: false,
+          },
+          text('Subagent reply.', 'call_a'),
+          {
+            _tag: 'prompt',
+            parentToolUseId: null,
+            source: 'earlier',
+            text: '<task-notification>done</task-notification>',
+            isMeta: true,
+          },
+          text('Main part 2.'),
+          {
+            _tag: 'prompt',
+            parentToolUseId: null,
+            source: 'earlier',
+            text: 'Trailing meta.',
+            isMeta: true,
+          },
+        ];
+        const ctx = yield* setup({
+          fake: { sessions: { 'session-meta': { cwd: '/elsewhere', history: withMeta } } },
+          session: { sessionId: 'session-meta' },
+        });
+        assert.equal(ctx.worker.lastAnswer, 'Main part 1.\n\nMain part 2.');
+        const snapshot = yield* ctx.snapshot;
+        assert.deepEqual(snapshot, {
+          _tag: 'TranscriptSnapshot',
+          entries: [
+            { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'First.' },
+            text('Old answer.'),
+            { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'Second.' },
+            text('Main part 1.'),
+            {
+              _tag: 'prompt',
+              parentToolUseId: 'call_a',
+              source: 'earlier',
+              text: 'Subagent prompt.',
+            },
+            text('Subagent reply.', 'call_a'),
+            text('Main part 2.'),
+          ],
+        });
+        for (const item of snapshot.entries) {
+          assert.equal('isMeta' in item, false);
+        }
       }),
     ));
 

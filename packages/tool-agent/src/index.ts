@@ -17,6 +17,7 @@ export { defaultProgressPrompt, defaultProgressSchedule } from './progress.ts';
 export {
   WorkerSetupError,
   type Attached,
+  type AttachedEntry,
   type WorkerEvent,
   type WorkerMessage,
   type WorkerType,

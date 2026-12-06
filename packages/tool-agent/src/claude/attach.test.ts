@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import type { SDKSessionInfo, SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Effect, Exit } from 'effect';
 
-import { WorkerSetupError } from '../worker.ts';
+import { lastAnswer, WorkerSetupError } from '../worker.ts';
 import { attachWith, type SessionStore } from './attach.ts';
 import { stored, text, toolUse } from './frames.test.ts';
 
@@ -70,7 +70,7 @@ describe('attach', () => {
       subagents: { sub1: [stored('user', 'Explore.'), stored('assistant', [text('Report.')])] },
     });
     const attached = await Effect.runPromise(attachWith(fake.sessions, '/configured')('session'));
-    assert.equal(attached.lastAnswer, 'Main answer.');
+    assert.equal(lastAnswer(attached.history), 'Main answer.');
     assert.deepEqual(
       attached.history.map((entry) => entry._tag),
       ['prompt', 'text'],

@@ -8,9 +8,11 @@ import type { SDKMessage, SessionMessage } from '@anthropic-ai/claude-agent-sdk'
 
 import { capped, oneThinkingPerStretch } from '../content.ts';
 import type { TranscriptEntry } from '../schema.ts';
+import type { AttachedEntry } from '../worker.ts';
 import { turnOutcome, type RateLimit } from './failure.ts';
 
 type Block = Readonly<Record<string, unknown>>;
+type NonPromptEntry = Exclude<TranscriptEntry, { readonly _tag: 'prompt' }>;
 
 const isRecord = (value: unknown): value is Block => typeof value === 'object' && value !== null;
 
@@ -44,8 +46,8 @@ const assistantEntries = (
   content: unknown,
   parentToolUseId: string | null,
   history: boolean,
-): ReadonlyArray<TranscriptEntry> =>
-  blocksOf(content).flatMap((block): ReadonlyArray<TranscriptEntry> => {
+): ReadonlyArray<NonPromptEntry> =>
+  blocksOf(content).flatMap((block): ReadonlyArray<NonPromptEntry> => {
     if (block['type'] === 'thinking' || block['type'] === 'redacted_thinking') {
       return history ? [{ _tag: 'thinking', parentToolUseId, summary: '' }] : [];
     }
@@ -69,28 +71,12 @@ const assistantEntries = (
     ];
   });
 
-/**
- * User content: tool results, and, when `history` is set (stored messages), the prompt text. Live
- * prompts are not re-read from echoes: the pool records what it sends.
- */
-const userEntries = (
+/** Tool results from a user message's content blocks. */
+const toolResultEntries = (
   content: unknown,
   parentToolUseId: string | null,
-  history: boolean,
-): ReadonlyArray<TranscriptEntry> => {
-  if (typeof content === 'string') {
-    return history ? [{ _tag: 'prompt', parentToolUseId, source: 'earlier', text: content }] : [];
-  }
-  const blocks = blocksOf(content);
-  const text = blocks
-    .flatMap((block) => {
-      const value = block['type'] === 'text' ? stringField(block, 'text') : undefined;
-      return value === undefined ? [] : [value];
-    })
-    .join('\n\n');
-  const prompt: ReadonlyArray<TranscriptEntry> =
-    history && text !== '' ? [{ _tag: 'prompt', parentToolUseId, source: 'earlier', text }] : [];
-  const results = blocks.flatMap((block): ReadonlyArray<TranscriptEntry> => {
+): ReadonlyArray<NonPromptEntry> =>
+  blocksOf(content).flatMap((block): ReadonlyArray<NonPromptEntry> => {
     const toolUseId = stringField(block, 'tool_use_id');
     if (block['type'] !== 'tool_result' || toolUseId === undefined) return [];
     const result = capped(toolResultText(block));
@@ -105,7 +91,63 @@ const userEntries = (
       },
     ];
   });
-  return [...prompt, ...results];
+
+/**
+ * Whether a stored Claude user message is synthetic/meta rather than a real user turn:
+ * `isMeta: true` or `is_meta: true` (the SDK's runtime field for `isMeta`, `isCompactSummary`, and
+ * `isVisibleInTranscriptOnly`), `isCompactSummary: true`, `origin.kind === 'task-notification'`, or
+ * text whose trimmed content starts with `<task-notification>`.
+ */
+const isMetaUserMessage = (message: SessionMessage, text: string): boolean => {
+  const raw = message as unknown as Block;
+  if (raw['isMeta'] === true || raw['is_meta'] === true || raw['isCompactSummary'] === true) {
+    return true;
+  }
+  const origin = raw['origin'];
+  if (isRecord(origin) && origin['kind'] === 'task-notification') return true;
+  return text.trimStart().startsWith('<task-notification>');
+};
+
+/**
+ * Stored user content: prompt text (marked with `isMeta`) and any tool results. Live user echoes
+ * use `toolResultEntries` directly: the session records prompts it sends.
+ */
+const storedUserEntries = (
+  message: SessionMessage,
+  content: unknown,
+  parentToolUseId: string | null,
+): ReadonlyArray<AttachedEntry> => {
+  if (typeof content === 'string') {
+    return [
+      {
+        _tag: 'prompt',
+        parentToolUseId,
+        source: 'earlier',
+        text: content,
+        isMeta: isMetaUserMessage(message, content),
+      },
+    ];
+  }
+  const blocks = blocksOf(content);
+  const text = blocks
+    .flatMap((block) => {
+      const value = block['type'] === 'text' ? stringField(block, 'text') : undefined;
+      return value === undefined ? [] : [value];
+    })
+    .join('\n\n');
+  const prompt: ReadonlyArray<AttachedEntry> =
+    text !== ''
+      ? [
+          {
+            _tag: 'prompt',
+            parentToolUseId,
+            source: 'earlier',
+            text,
+            isMeta: isMetaUserMessage(message, text),
+          },
+        ]
+      : [];
+  return [...prompt, ...toolResultEntries(content, parentToolUseId)];
 };
 
 /**
@@ -123,7 +165,7 @@ export const frameEntries = (
     case 'user':
       return 'isReplay' in frame && frame.isReplay
         ? []
-        : userEntries(frame.message.content, frame.parent_tool_use_id, false);
+        : toolResultEntries(frame.message.content, frame.parent_tool_use_id);
     case 'result':
       return [{ _tag: 'turnEnd', parentToolUseId: null, ...turnOutcome(frame, rateLimit) }];
     case 'system':
@@ -139,7 +181,7 @@ export const frameEntries = (
 const storedEntries = (
   messages: ReadonlyArray<SessionMessage>,
   parentToolUseId: string | null,
-): ReadonlyArray<TranscriptEntry> =>
+): ReadonlyArray<AttachedEntry> =>
   messages.flatMap((message) => {
     if (!isRecord(message.message)) return [];
     const content = message.message['content'];
@@ -147,7 +189,7 @@ const storedEntries = (
       case 'assistant':
         return assistantEntries(content, parentToolUseId, true);
       case 'user':
-        return userEntries(content, parentToolUseId, true);
+        return storedUserEntries(message, content, parentToolUseId);
       default:
         return [];
     }
@@ -209,7 +251,7 @@ export const historyEntries = (
     readonly agentId: string;
     readonly messages: ReadonlyArray<SessionMessage>;
   }>,
-): ReadonlyArray<TranscriptEntry> => {
+): ReadonlyArray<AttachedEntry> => {
   const lists: ReadonlyArray<{
     readonly owner: Owner;
     readonly messages: ReadonlyArray<SessionMessage>;
@@ -271,7 +313,7 @@ export const historyEntries = (
   const render = (
     messages: ReadonlyArray<SessionMessage>,
     parentToolUseId: string | null,
-  ): ReadonlyArray<TranscriptEntry> =>
+  ): ReadonlyArray<AttachedEntry> =>
     storedEntries(messages, parentToolUseId).flatMap((entry) =>
       entry._tag === 'toolCall'
         ? [
@@ -293,36 +335,4 @@ export const historyEntries = (
     );
 
   return oneThinkingPerStretch(render(mainMessages, null));
-};
-
-/** `SessionMessage.message` is `unknown`: its `content`, if it has one. */
-const storedContent = (message: SessionMessage): unknown =>
-  isRecord(message.message) ? message.message['content'] : undefined;
-
-/** The non-empty `text` blocks of stored content, in order. */
-const storedTexts = (content: unknown): ReadonlyArray<string> =>
-  blocksOf(content).flatMap((block) => {
-    const value = block['type'] === 'text' ? stringField(block, 'text') : undefined;
-    return value === undefined || value === '' ? [] : [value];
-  });
-
-/**
- * A stored session's last answer: every top-level assistant text after the last top-level prompt
- * of the main chain, joined with a blank line (as a forward result reads), or `undefined` when there
- * is none. A prompt is a top-level user message whose content is a string or has a text block, so
- * one holding only tool results is not one. Subagents are not read.
- */
-export const lastAnswer = (mainMessages: ReadonlyArray<SessionMessage>): string | undefined => {
-  const topLevel = mainMessages.filter((message) => message.parent_tool_use_id === null);
-  const start = topLevel.findLastIndex((message) => {
-    if (message.type !== 'user') return false;
-    const content = storedContent(message);
-    return typeof content === 'string' || storedTexts(content).length > 0;
-  });
-  const answer = topLevel
-    .slice(start + 1)
-    .filter((message) => message.type === 'assistant')
-    .flatMap((message) => storedTexts(storedContent(message)))
-    .join('\n\n');
-  return answer === '' ? undefined : answer;
 };

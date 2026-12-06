@@ -5,6 +5,7 @@ import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 
 import { maxContentLength } from '../content.ts';
 import type { TranscriptEntry } from '../schema.ts';
+import { lastAnswer, visibleHistory, type AttachedEntry } from '../worker.ts';
 import {
   assistant,
   progress,
@@ -16,7 +17,7 @@ import {
   toolResults,
   toolUse,
 } from './frames.test.ts';
-import { frameEntries, historyEntries, lastAnswer, unplacedSubagent } from './transcript.ts';
+import { frameEntries, historyEntries, unplacedSubagent } from './transcript.ts';
 
 const call = (
   toolUseId: string,
@@ -45,11 +46,16 @@ const answer = (
   isError: false,
 });
 
-const prompt = (value: string, parentToolUseId: string | null = null): TranscriptEntry => ({
+const prompt = (
+  value: string,
+  parentToolUseId: string | null = null,
+  isMeta = false,
+): AttachedEntry => ({
   _tag: 'prompt',
   parentToolUseId,
   source: 'earlier',
   text: value,
+  isMeta,
 });
 
 const thinking = (parentToolUseId: string | null = null): TranscriptEntry => ({
@@ -529,26 +535,84 @@ describe('history entries', () => {
   });
 });
 
-describe('last answer', () => {
-  it('joins the top-level texts after the last prompt, skipping tool results and subagent text', () => {
-    assert.equal(
-      lastAnswer([
+describe('meta prompts and last answer', () => {
+  const withFields = (
+    message: SessionMessage,
+    extra: Readonly<Record<string, unknown>>,
+  ): SessionMessage => ({ ...message, ...extra }) as SessionMessage;
+
+  it('marks isMeta, is_meta, and <task-notification> user messages as meta', () => {
+    const entries = historyEntries(
+      [
+        stored('user', 'Real prompt.'),
+        withFields(stored('user', 'Injected caveat.'), { isMeta: true }),
+        withFields(stored('user', [text('SDK meta.')]), { is_meta: true }),
+        stored('user', '<task-notification>\n<task-id>1</task-id>\n</task-notification>'),
+        stored('user', [text('  <task-notification>done</task-notification>')]),
+        withFields(stored('user', 'Origin task notification.'), {
+          origin: { kind: 'task-notification' },
+        }),
+      ],
+      [],
+    );
+    assert.deepEqual(entries, [
+      prompt('Real prompt.', null, false),
+      prompt('Injected caveat.', null, true),
+      prompt('SDK meta.', null, true),
+      prompt('<task-notification>\n<task-id>1</task-id>\n</task-notification>', null, true),
+      prompt('  <task-notification>done</task-notification>', null, true),
+      prompt('Origin task notification.', null, true),
+    ]);
+    assert.deepEqual(visibleHistory(entries), [
+      { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'Real prompt.' },
+    ]);
+  });
+
+  it('joins the top-level texts after the last non-meta prompt, skipping tool results, subagent text and meta prompts', () => {
+    const entries = historyEntries(
+      [
         stored('user', 'First.'),
         stored('assistant', [text('Old answer.')]),
         stored('user', [text('Second.')]),
         stored('assistant', [text('Checking.'), toolUse('call_a', 'Agent')]),
-        stored('assistant', [text('Subagent text.')], 'call_a'),
         stored('user', [toolResult('call_a', 'Done.')]),
+        stored('user', '<task-notification>bg finished</task-notification>'),
         stored('assistant', [text('Final answer.')]),
-      ]),
-      'Checking.\n\nFinal answer.',
+        withFields(stored('user', 'Trailing meta.'), { isMeta: true }),
+      ],
+      [{ agentId: 'sub1', messages: [stored('assistant', [text('Subagent text.')], 'call_a')] }],
+    );
+    assert.equal(lastAnswer(entries), 'Checking.\n\nFinal answer.');
+    assert.ok(
+      !visibleHistory(entries).some(
+        (entry) =>
+          entry._tag === 'prompt' &&
+          (entry.text.includes('task-notification') || entry.text === 'Trailing meta.'),
+      ),
     );
   });
 
-  it('is undefined when nothing was answered after the last prompt', () => {
-    assert.equal(lastAnswer([]), undefined);
+  it('collapses thinking markers separated only by a meta prompt once visibleHistory drops it', () => {
+    const entries = historyEntries(
+      [
+        stored('assistant', [{ type: 'thinking', thinking: 'First.' }]),
+        stored('user', '<task-notification>done</task-notification>'),
+        stored('assistant', [{ type: 'thinking', thinking: 'Second.' }, text('Done.')]),
+      ],
+      [],
+    );
+    assert.deepEqual(visibleHistory(entries), [
+      { _tag: 'thinking', parentToolUseId: null, summary: '' },
+      line('Done.'),
+    ]);
+  });
+
+  it('is undefined when nothing was answered after the last non-meta prompt', () => {
+    assert.equal(lastAnswer(historyEntries([], [])), undefined);
     assert.equal(
-      lastAnswer([stored('assistant', [text('Earlier.')]), stored('user', 'Next.')]),
+      lastAnswer(
+        historyEntries([stored('assistant', [text('Earlier.')]), stored('user', 'Next.')], []),
+      ),
       undefined,
     );
   });

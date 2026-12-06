@@ -2,15 +2,10 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { maxContentLength } from '../content.ts';
+import { lastAnswer } from '../worker.ts';
 import { agentMessage, command, main, reasoning, spawn, userMessage } from './frames.test.ts';
 import { itemOf } from './protocol.ts';
-import {
-  completedEntries,
-  historyEntries,
-  lastAnswer,
-  toolCall,
-  toolResult,
-} from './transcript.ts';
+import { completedEntries, historyEntries, toolCall, toolResult } from './transcript.ts';
 
 const item = (value: unknown) => {
   const decoded = itemOf(value);
@@ -191,7 +186,7 @@ describe('completedEntries', () => {
     );
     assert.deepEqual(completedEntries(item(userMessage('m1', 'Go.')), null, false), []);
     assert.deepEqual(completedEntries(item(userMessage(null, 'Go.')), null, true), [
-      { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'Go.' },
+      { _tag: 'prompt', parentToolUseId: null, source: 'earlier', text: 'Go.', isMeta: false },
     ]);
   });
 });
@@ -245,8 +240,11 @@ describe('lastAnswer', () => {
       command('cmd'),
       agentMessage('Two.'),
     ].map(item);
-    assert.equal(lastAnswer(items), 'One.\n\nTwo.');
-    assert.equal(lastAnswer([userMessage(null, 'Only.')].map(item)), undefined);
-    assert.equal(lastAnswer([]), undefined);
+    assert.equal(lastAnswer(historyEntries(main, new Map([[main, items]]))), 'One.\n\nTwo.');
+    assert.equal(
+      lastAnswer(historyEntries(main, new Map([[main, [userMessage(null, 'Only.')].map(item)]]))),
+      undefined,
+    );
+    assert.equal(lastAnswer(historyEntries(main, new Map([[main, []]]))), undefined);
   });
 });

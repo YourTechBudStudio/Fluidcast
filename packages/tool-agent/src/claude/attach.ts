@@ -11,7 +11,7 @@ import type {
 import { Effect } from 'effect';
 
 import { WorkerSetupError, type Attached } from '../worker.ts';
-import { historyEntries, lastAnswer } from './transcript.ts';
+import { historyEntries } from './transcript.ts';
 
 /** The SDK's session readers. */
 export interface SessionStore {
@@ -22,9 +22,8 @@ export interface SessionStore {
 }
 
 /**
- * Checks a session exists and reads its directory (its recorded one, else `cwd`), its history,
- * with each earlier subagent nested under its starting call, and its main chain's last answer.
- * Spawns nothing.
+ * Checks a session exists and reads its directory (its recorded one, else `cwd`) and its history,
+ * with each earlier subagent nested under its starting call. Spawns nothing.
  */
 export const attachWith =
   (store: SessionStore, cwd: string) =>
@@ -49,5 +48,5 @@ export const attachWith =
           Effect.map((messages) => ({ agentId, messages })),
         ),
       );
-      return { cwd: dir, history: historyEntries(main, subagents), lastAnswer: lastAnswer(main) };
+      return { cwd: dir, history: historyEntries(main, subagents) };
     });

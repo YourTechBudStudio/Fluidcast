@@ -12,9 +12,10 @@ import {
 } from '@yourtechbudstudio/fluidcast-harness/protocol';
 
 import type { Modifier } from './schema.ts';
-import { forwardToolName, type TranscriptEntry } from './schema.ts';
+import { forwardToolName } from './schema.ts';
 import {
   WorkerSetupError,
+  type Attached,
   type WorkerEvent,
   type WorkerMessage,
   type WorkerType,
@@ -91,16 +92,7 @@ export const fakeWorkerType = (
   options: {
     readonly cwd?: string;
     readonly composeMessage?: (prompt: string, modifiers: ReadonlyArray<Modifier>) => string;
-    readonly sessions?: Readonly<
-      Record<
-        string,
-        {
-          readonly cwd: string;
-          readonly history: ReadonlyArray<TranscriptEntry>;
-          readonly lastAnswer?: string;
-        }
-      >
-    >;
+    readonly sessions?: Readonly<Record<string, Attached>>;
     /** Default: no skills. */
     readonly listSkills?: WorkerType['listSkills'];
   } = {},

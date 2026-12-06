@@ -299,7 +299,6 @@ const instruction = {
   correctMisrepresentation:
     '- If anything said or shown to the user misrepresents your work, correct it in your response.',
   noAskUserQuestion: '- Do not use the AskUserQuestion tool.',
-  foreground: '- Run tasks and shell commands in the foreground, not in the background.',
 } as const;
 
 /** The default text the worker receives. Nothing is XML-escaped. */
@@ -330,7 +329,6 @@ export const renderHandoff = (handoff: Omit<Handoff, 'rendered' | 'modifiers'>):
     instruction.voiceAddsNothing,
     instruction.correctMisrepresentation,
     instruction.noAskUserQuestion,
-    instruction.foreground,
   ].join('\n');
 };
 
@@ -362,11 +360,7 @@ export const renderSkillHandoff = (
       ].join('\n'),
     );
   }
-  blocks.push(
-    ['Rules:', instruction.unattended, instruction.noAskUserQuestion, instruction.foreground].join(
-      '\n',
-    ),
-  );
+  blocks.push(['Rules:', instruction.unattended, instruction.noAskUserQuestion].join('\n'));
   const text = blocks.join('\n\n');
   return words === '' ? `\n${text}` : text;
 };

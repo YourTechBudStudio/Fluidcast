@@ -17,9 +17,11 @@ export const capped = (text: string) =>
  * Live, one marker starts each thinking stretch and only an entry of the same parent ends it, so
  * this makes a restored session show what a live one would have.
  */
-export const oneThinkingPerStretch = (
-  entries: ReadonlyArray<TranscriptEntry>,
-): ReadonlyArray<TranscriptEntry> => {
+export const oneThinkingPerStretch = <
+  Entry extends Pick<TranscriptEntry, '_tag' | 'parentToolUseId'>,
+>(
+  entries: ReadonlyArray<Entry>,
+): ReadonlyArray<Entry> => {
   const last = new Map<string | null, TranscriptEntry['_tag']>();
   return entries.filter((entry) => {
     const repeated = entry._tag === 'thinking' && last.get(entry.parentToolUseId) === 'thinking';

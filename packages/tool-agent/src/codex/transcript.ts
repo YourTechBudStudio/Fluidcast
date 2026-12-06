@@ -9,7 +9,10 @@
  */
 import { capped, oneThinkingPerStretch } from '../content.ts';
 import type { TranscriptEntry } from '../schema.ts';
+import type { AttachedEntry } from '../worker.ts';
 import { errorInfoName, type Item } from './protocol.ts';
+
+type NonPromptEntry = Exclude<TranscriptEntry, { readonly _tag: 'prompt' }>;
 
 /** Items that are a tool call with a result. */
 const toolItems: ReadonlySet<string> = new Set([
@@ -153,7 +156,7 @@ const resultOf = (item: Item): { readonly content: string; readonly isError: boo
   }
 };
 
-export const toolCall = (item: Item, parentToolUseId: string | null): TranscriptEntry => {
+export const toolCall = (item: Item, parentToolUseId: string | null): NonPromptEntry => {
   const { name, input } = callOf(item);
   const text = capped(JSON.stringify(input ?? {}));
   return {
@@ -166,7 +169,7 @@ export const toolCall = (item: Item, parentToolUseId: string | null): Transcript
   };
 };
 
-export const toolResult = (item: Item, parentToolUseId: string | null): TranscriptEntry => {
+export const toolResult = (item: Item, parentToolUseId: string | null): NonPromptEntry => {
   const { content, isError } = resultOf(item);
   const text = capped(content);
   return {
@@ -194,11 +197,26 @@ const promptText = (item: Item): string =>
  * text, plan and compaction status, and, for stored history only (`history`), user prompts and a
  * `thinking` marker per reasoning item. Live, a reasoning item is marked when it starts instead.
  */
-export const completedEntries = (
+export function completedEntries(
+  item: Item,
+  parentToolUseId: string | null,
+  history: false,
+): ReadonlyArray<TranscriptEntry>;
+export function completedEntries(
+  item: Item,
+  parentToolUseId: string | null,
+  history: true,
+): ReadonlyArray<AttachedEntry>;
+export function completedEntries(
   item: Item,
   parentToolUseId: string | null,
   history: boolean,
-): ReadonlyArray<TranscriptEntry> => {
+): ReadonlyArray<AttachedEntry>;
+export function completedEntries(
+  item: Item,
+  parentToolUseId: string | null,
+  history: boolean,
+): ReadonlyArray<AttachedEntry> {
   switch (item.type) {
     case 'reasoning':
       return history ? [{ _tag: 'thinking', parentToolUseId, summary: '' }] : [];
@@ -211,13 +229,13 @@ export const completedEntries = (
     case 'userMessage': {
       const text = promptText(item);
       return history && text !== ''
-        ? [{ _tag: 'prompt', parentToolUseId, source: 'earlier', text }]
+        ? [{ _tag: 'prompt', parentToolUseId, source: 'earlier', text, isMeta: false }]
         : [];
     }
     default:
       return [];
   }
-};
+}
 
 /** A `turn/plan/updated` as one status line per step, after its explanation. */
 export const planStatus = (
@@ -257,16 +275,16 @@ export const turnEnd = (
 export const historyEntries = (
   mainThreadId: string,
   threads: ReadonlyMap<string, ReadonlyArray<Item>>,
-): ReadonlyArray<TranscriptEntry> => {
+): ReadonlyArray<AttachedEntry> => {
   const rendered = new Set<string>();
   const render = (
     threadId: string,
     parentToolUseId: string | null,
-  ): ReadonlyArray<TranscriptEntry> => {
+  ): ReadonlyArray<AttachedEntry> => {
     // A thread is shown once, even if several calls name it.
     if (rendered.has(threadId)) return [];
     rendered.add(threadId);
-    return (threads.get(threadId) ?? []).flatMap((item): ReadonlyArray<TranscriptEntry> =>
+    return (threads.get(threadId) ?? []).flatMap((item): ReadonlyArray<AttachedEntry> =>
       isToolItem(item)
         ? [
             toolCall(item, parentToolUseId),
@@ -277,17 +295,4 @@ export const historyEntries = (
     );
   };
   return oneThinkingPerStretch(render(mainThreadId, null));
-};
-
-/**
- * A stored main thread's last answer: every agent message after its last user message, joined by
- * blank lines (the same rule as for Claude Code), or `undefined` when there is none.
- */
-export const lastAnswer = (items: ReadonlyArray<Item>): string | undefined => {
-  const start = items.findLastIndex((item) => item.type === 'userMessage');
-  const answer = items
-    .slice(start + 1)
-    .flatMap((item) => (item.type === 'agentMessage' && item.text ? [item.text] : []))
-    .join('\n\n');
-  return answer === '' ? undefined : answer;
 };

@@ -41,8 +41,7 @@ const rules = `Respond to the user's latest words. They are the user's own, and 
 - You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.
 - The voice adds nothing of its own. When the user asks to slow down, repeat or re-explain something, do it in your response.
 - If anything said or shown to the user misrepresents your work, correct it in your response.
-- Do not use the AskUserQuestion tool.
-- Run tasks and shell commands in the foreground, not in the background.`;
+- Do not use the AskUserQuestion tool.`;
 
 const diagram =
   'sequenceDiagram\n  Client->>Backend: request\n  Backend-->>Client: 503, retry later';
@@ -462,8 +461,7 @@ describe('parseModifier', () => {
 
 const standing = `Rules:
 - You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.
-- Do not use the AskUserQuestion tool.
-- Run tasks and shell commands in the foreground, not in the background.`;
+- Do not use the AskUserQuestion tool.`;
 
 const question = (
   input: Extract<ConversationEntry, { kind: 'question' }>['input'],
@@ -524,7 +522,7 @@ Question: Which sections?
 Answer: Tabs; One page`;
 
 describe('renderSkillHandoff', () => {
-  it('renders words, then answered questions only, then the three standing instructions', () => {
+  it('renders words, then answered questions only, then the two standing instructions', () => {
     assert.equal(
       renderSkillHandoff('make three mockups of the settings page', window),
       `make three mockups of the settings page\n\n---\n${answers}\n\n${standing}`,

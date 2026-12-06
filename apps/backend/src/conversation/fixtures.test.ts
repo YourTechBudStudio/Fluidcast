@@ -162,7 +162,13 @@ const fakeWorkerType = (
   composeMessage: (prompt) => prompt,
   attach: (sessionId) =>
     attachFailure === undefined
-      ? Effect.succeed({ cwd, history: [], lastAnswer })
+      ? Effect.succeed({
+          cwd,
+          history:
+            lastAnswer === undefined
+              ? []
+              : [{ _tag: 'text', parentToolUseId: null, text: lastAnswer }],
+        })
       : Effect.fail(new WorkerSetupError({ sessionId, reason: attachFailure })),
   connect: () => Stream.die('the fake worker never connects'),
   listSkills: () => Effect.succeed([]),

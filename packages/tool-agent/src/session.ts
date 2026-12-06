@@ -43,7 +43,14 @@ import {
   type WorkerStatus,
   type WorkerSummary,
 } from './schema.ts';
-import type { WorkerEvent, WorkerMessage, WorkerSetupError, WorkerType } from './worker.ts';
+import {
+  lastAnswer,
+  visibleHistory,
+  type WorkerEvent,
+  type WorkerMessage,
+  type WorkerSetupError,
+  type WorkerType,
+} from './worker.ts';
 
 type Outcome = Deferred.Deferred<ForwardResult, ToolError | ToolFault>;
 type TurnEndEntry = Extract<TranscriptEntry, { readonly _tag: 'turnEnd' }>;
@@ -164,7 +171,7 @@ export interface WorkerSession {
   readonly sessionId: Effect.Effect<string | null>;
   /** The skills in the worker's directory, listed on the first read and kept for the session. */
   readonly skills: Effect.Effect<ReadonlyArray<Skill>, SkillsUnavailable>;
-  /** The preloaded session's last answer (`Attached.lastAnswer`); `undefined` for a new session. */
+  /** The preloaded session's last answer, derived from its history; `undefined` for a new session. */
   readonly lastAnswer: string | undefined;
 }
 
@@ -194,7 +201,7 @@ export const makeWorkerSession = (
       fault: undefined,
       period: undefined,
       undelivered: [],
-      transcript: attached?.history ?? [],
+      transcript: attached === undefined ? [] : visibleHistory(attached.history),
       openings: new Map(),
     });
 
@@ -459,7 +466,7 @@ export const makeWorkerSession = (
       fault,
       sessionId,
       skills,
-      lastAnswer: attached?.lastAnswer,
+      lastAnswer: attached === undefined ? undefined : lastAnswer(attached.history),
     };
   });
 

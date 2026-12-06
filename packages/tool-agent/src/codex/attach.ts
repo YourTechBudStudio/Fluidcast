@@ -5,11 +5,11 @@
  */
 import { Effect, Schema } from 'effect';
 
-import { WorkerSetupError, type Attached } from '../worker.ts';
+import { lastAnswer, WorkerSetupError, type Attached } from '../worker.ts';
 import type { OpenTransport } from './process.ts';
 import { itemOf, ThreadReadResponse, TurnsPage, type Item } from './protocol.ts';
 import { failureAnnotations, shortLived, type Rpc } from './rpc.ts';
-import { historyEntries, lastAnswer, spawnedThreads } from './transcript.ts';
+import { historyEntries, spawnedThreads } from './transcript.ts';
 
 /** `thread/turns/list` on a thread that has no turns yet. */
 const noTurnsCode = -32601;
@@ -65,9 +65,8 @@ const threadRecord = (rpc: Rpc, threadId: string) =>
   );
 
 /**
- * A stored thread's recorded directory, its history (the main thread, with each subagent thread
- * its items start read too, recursively, and nested under the item that started it) and the main
- * thread's last answer.
+ * A stored thread's recorded directory and its history (the main thread, with each subagent thread
+ * its items start read too, recursively, and nested under the item that started it).
  */
 export const attachWith =
   (open: OpenTransport) =>
@@ -87,7 +86,6 @@ export const attachWith =
         return {
           cwd,
           history: historyEntries(sessionId, threads),
-          lastAnswer: lastAnswer(threads.get(sessionId) ?? []),
         };
       }),
     );
@@ -113,7 +111,7 @@ export const readThreadWith =
         return {
           model: thread.model ?? undefined,
           effort: thread.reasoningEffort ?? undefined,
-          lastAnswer: lastAnswer(items),
+          lastAnswer: lastAnswer(historyEntries(threadId, new Map([[threadId, items]]))),
         };
       }),
     );

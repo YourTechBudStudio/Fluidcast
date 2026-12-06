@@ -51,7 +51,8 @@ export function Subtitle({ line }: { readonly line: SubtitleLine | null }) {
               </span>
             )}
             <span
-              className={`block max-w-[60ch] text-balance transition-colors duration-(--duration-room) ease-expo ${toneClass[line.tone]}`}
+              title={line.tone === 'you' ? line.text : undefined}
+              className={`${line.tone === 'you' ? 'line-clamp-2' : 'block'} max-w-[60ch] text-balance transition-colors duration-(--duration-room) ease-expo ${toneClass[line.tone]}`}
             >
               {line.text}
             </span>
