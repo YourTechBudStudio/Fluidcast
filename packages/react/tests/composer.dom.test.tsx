@@ -39,7 +39,7 @@ const mountWith = async (skills: ReadonlyArray<Skill> | TransportError) => {
   const { container } = await mount(<FluidcastPlayer connection={s.connection()} visible />);
   const root = container.querySelector<HTMLDivElement>('.fluidcast-player')!;
   const field = root.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
-  await waitFor(() => !field.disabled, 'composer ready');
+  await waitFor(() => field.getAttribute('aria-disabled') !== 'true', 'composer ready');
   await settle();
   await interact(() => field.focus());
   const listbox = () => root.querySelector('[role="listbox"]');

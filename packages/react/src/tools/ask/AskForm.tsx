@@ -83,13 +83,16 @@ export function AskForm({
     else submit(answerForOption(input, draft, index));
   };
 
-  // Number keys pick options, or Continue, when no typing target in this player has focus. A checkpoint's Continue
-  // also takes Enter, unless a focused control would take that Enter itself.
+  // Number keys pick options, or Continue, when no typing target in this player has focus, or while this question's
+  // own text box has focus and is still empty: the box takes focus when the question opens, and the number hints stay
+  // true. A checkpoint's Continue also takes Enter, unless a focused control would take that Enter itself.
   useRootKeydown(
     (event) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || event.isComposing) return;
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
-      if (typingTarget(event.target)) return;
+      const own = box.current;
+      const emptyBox = own !== null && event.target === own && own.value === '';
+      if (typingTarget(event.target) && !(emptyBox && /^[1-9]$/.test(event.key))) return;
       if (event.key === 'Enter') {
         if (!checkpoint || event.shiftKey || interactive(event.target)) return;
         event.preventDefault();
@@ -321,12 +324,15 @@ function FreeText({
           ref={box}
           rows={1}
           value={text}
-          disabled={disabled}
+          // Read-only, never disabled: a disabled box drops focus out of the player.
+          readOnly={disabled}
+          aria-disabled={disabled || undefined}
+          data-primary-input
           onChange={(event) => onText(event.target.value)}
           onKeyDown={onKeyDown}
           placeholder={placeholder}
           aria-label={label}
-          className="max-h-30 min-h-11 min-w-0 flex-1 resize-none bg-transparent py-[11px] text-[15.5px] leading-[22px] text-fg outline-none placeholder:text-fg-subtle disabled:cursor-not-allowed disabled:text-fg-subtle"
+          className="max-h-30 min-h-11 min-w-0 flex-1 resize-none bg-transparent py-[11px] text-[15.5px] leading-[22px] text-fg outline-none placeholder:text-fg-subtle aria-disabled:cursor-not-allowed aria-disabled:text-fg-subtle"
         />
         {send && (
           <Button

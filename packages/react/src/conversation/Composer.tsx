@@ -245,7 +245,10 @@ export function Composer({
             ref={box}
             rows={1}
             value={text}
-            disabled={!editable}
+            // Read-only, never disabled: a disabled box drops focus out of the player.
+            readOnly={!editable}
+            aria-disabled={!editable || undefined}
+            data-primary-input
             onChange={(event) => {
               setText(event.target.value);
               if (firstWord(event.target.value) !== dismissed) setDismissed(null);
@@ -265,7 +268,7 @@ export function Composer({
             aria-expanded={open}
             aria-controls={open ? listboxId : undefined}
             aria-activedescendant={open ? optionId(highlight) : undefined}
-            className={`relative max-h-30 min-h-11 w-full min-w-0 resize-none bg-transparent py-[11px] text-base leading-[22px] outline-none placeholder:text-fg-subtle disabled:cursor-not-allowed disabled:text-fg-subtle ${coloured > 0 ? 'text-transparent caret-fg' : 'text-fg'}`}
+            className={`relative max-h-30 min-h-11 w-full min-w-0 resize-none bg-transparent py-[11px] text-base leading-[22px] outline-none placeholder:text-fg-subtle aria-disabled:cursor-not-allowed aria-disabled:text-fg-subtle ${coloured > 0 ? 'text-transparent caret-fg' : 'text-fg'}`}
           />
         </div>
         <div

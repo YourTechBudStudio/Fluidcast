@@ -12,7 +12,7 @@ The player is a client in the sense of [ADR 0001](../adrs/0001-state-ownership.m
 
 - **A session connection.** A transport for one backend session, covering conversation commands, events, and speech, plus worker status and transcript streams. It reuses the Client SDK's transport abstraction. The player never sees provider credentials, URLs, routes, agents, or the host's configuration.
 - **Visibility.** Whether the host is showing the player now.
-- **Keyboard focus.** The host decides when the player receives keys by focusing its root. The player never focuses itself.
+- **Keyboard focus.** The host decides when the player receives keys by focusing its root. The player never takes focus from outside its root; it only moves focus within itself: focus it holds follows its content when that content changes, and an open question takes focus from the root (except under a coarse pointer, where focusing a text box would raise the on-screen keyboard).
 - **A sized container.** The player fills the element it is placed in.
 - **A theme, optionally.** `data-theme="light"` on the player's root or any ancestor selects the light theme (Catppuccin Latte); without it the player is dark (Catppuccin Macchiato). The player owns both palettes, so the host never sets colours. Styles and the visuals follow a theme change at once; each Show renders in the theme of the moment it renders and keeps those colours.
 
