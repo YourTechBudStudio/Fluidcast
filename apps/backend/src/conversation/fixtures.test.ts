@@ -1,23 +1,16 @@
 /** Test-only builders and fakes (named `.test.ts` so builds leave it out; it has no tests). */
-import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Context, Effect, Layer, Schema, type Scope, Stream } from 'effect';
 import { LanguageModel } from 'effect/ai';
 
 import { routes, SessionStatusJson, StartFailed, type StartRequest } from '@fluidcast/app-contract';
 import { SpeechSynthesizer } from '@yourtechbudstudio/fluidcast-core/speech';
 import { layer as harnessLayer, Session, SummaryModel } from '@yourtechbudstudio/fluidcast-harness';
-import {
-  WorkerSetupError,
-  type WorkerHandle,
-  type WorkerType,
-} from '@yourtechbudstudio/fluidcast-tool-agent';
-import type { ClaudeWorkerOptions } from '@yourtechbudstudio/fluidcast-tool-agent/claude';
-import type {
-  CodexThread,
-  CodexWorkerOptions,
-} from '@yourtechbudstudio/fluidcast-tool-agent/codex';
+import type { Worker, WorkerEntry, WorkerHandle } from '@yourtechbudstudio/fluidcast-tool-agent';
 import type { WorkerSummary } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
+import type { ClaudeWorkerOptions } from '../workers/claude/index.ts';
+import type { CodexWorkerOptions } from '../workers/codex/index.ts';
+import { WorkerSetupError } from '../workers/shared.ts';
 import { ActiveSession, makeActiveSession } from './active.ts';
 import type { BuiltSession, ConversationConfig, SessionSources } from './session.ts';
 
@@ -138,87 +131,69 @@ export const conversationConfig = (
   ...overrides,
 });
 
-/** A stored session message with the given content. */
-export const storedMessage = (
-  type: SessionMessage['type'],
-  content: unknown,
-  parent: string | null = null,
-): SessionMessage => ({
-  type,
-  uuid: crypto.randomUUID(),
-  session_id: 'stored',
-  message: { role: type, content },
-  parent_tool_use_id: parent,
-  parent_agent_id: null,
-});
-
-/** A worker type that spawns nothing: `attach` succeeds, or fails with `attachFailure`. */
-const fakeWorkerType = (
-  cwd: string,
+/** A live worker fake that spawns nothing: emits an initial snapshot, then stays open. */
+const fakeWorker = (
+  sessionId: string | undefined,
   attachFailure: WorkerSetupError['reason'] | undefined,
-  lastAnswer: string | undefined,
-): WorkerType => ({
-  cwd,
-  composeMessage: (prompt) => prompt,
-  attach: (sessionId) =>
-    attachFailure === undefined
-      ? Effect.succeed({
-          cwd,
-          history:
-            lastAnswer === undefined
-              ? []
-              : [{ _tag: 'text', parentToolUseId: null, text: lastAnswer }],
-        })
-      : Effect.fail(new WorkerSetupError({ sessionId, reason: attachFailure })),
-  connect: () => Stream.die('the fake worker never connects'),
-  listSkills: () => Effect.succeed([]),
-});
+  history: ReadonlyArray<WorkerEntry>,
+): Effect.Effect<Worker, WorkerSetupError, Scope.Scope> =>
+  attachFailure !== undefined && sessionId !== undefined
+    ? Effect.fail(new WorkerSetupError({ sessionId, reason: attachFailure }))
+    : Effect.succeed({
+        observe: Stream.concat(
+          Stream.make({
+            _tag: 'Snapshot' as const,
+            sessionId: sessionId ?? null,
+            busy: false,
+            backgroundTasks: 0,
+            history,
+          }),
+          Stream.never,
+        ),
+        send: () => Effect.die('the fake worker never receives messages'),
+        skills: Effect.succeed([]),
+      });
 
 /**
- * Fake `SessionSources`: stored Claude messages (or a throw), a stored Codex thread (or a read
- * failure), and worker types for both agents that record the options they were made with, plus
- * each read thread's ID and environment. Every `attach` succeeds, or fails with `attachFailure`;
- * a Claude attach reads `answer` as the last answer, a Codex one the thread's `lastAnswer`.
+ * Fake `SessionSources`: live worker factories for both agents that record the options they were
+ * made with. On resume (`sessionId` set), they emit `history` (or `[prompt, text(answer)]` when
+ * `answer` is given) in their initial `WorkerSnapshot`, or fail with `attachFailure`.
  */
 export const fakeSources = (options: {
-  readonly messages?: ReadonlyArray<SessionMessage> | 'throw';
   readonly answer?: string;
-  readonly thread?: CodexThread | 'fail';
+  readonly history?: ReadonlyArray<WorkerEntry>;
   readonly attachFailure?: WorkerSetupError['reason'];
 }) => {
   const workers: Array<ClaudeWorkerOptions> = [];
   const codexWorkers: Array<CodexWorkerOptions> = [];
-  const threadReads: Array<{ readonly threadId: string; readonly environment: unknown }> = [];
+  const historyFor = (sessionId: string | undefined): ReadonlyArray<WorkerEntry> => {
+    if (sessionId === undefined) return [];
+    if (options.history !== undefined) return options.history;
+    if (options.answer === undefined) return [];
+    return [
+      { _tag: 'prompt', parentToolUseId: null, text: 'Question', isMeta: false },
+      { _tag: 'text', parentToolUseId: null, text: options.answer },
+    ];
+  };
   const sources: SessionSources = {
     claudeWorker: (workerOptions) => {
       workers.push(workerOptions);
-      return fakeWorkerType(workerOptions.cwd, options.attachFailure, options.answer);
-    },
-    sessionMessages: async () => {
-      if (options.messages === 'throw') throw new Error('unreadable');
-      return options.messages ?? [];
+      return fakeWorker(
+        workerOptions.sessionId,
+        options.attachFailure,
+        historyFor(workerOptions.sessionId),
+      );
     },
     codexWorker: (workerOptions) => {
       codexWorkers.push(workerOptions);
-      return fakeWorkerType(
-        workerOptions.cwd,
+      return fakeWorker(
+        workerOptions.sessionId,
         options.attachFailure,
-        typeof options.thread === 'object' ? options.thread.lastAnswer : undefined,
+        historyFor(workerOptions.sessionId),
       );
     },
-    readCodexThread: (threadId, { environment }) => {
-      threadReads.push({ threadId, environment });
-      const thread = options.thread ?? {
-        model: undefined,
-        effort: undefined,
-        lastAnswer: undefined,
-      };
-      return thread === 'fail'
-        ? Effect.fail(new WorkerSetupError({ sessionId: threadId, reason: 'SessionUnreadable' }))
-        : Effect.succeed(thread);
-    },
   };
-  return { sources, workers, codexWorkers, threadReads };
+  return { sources, workers, codexWorkers };
 };
 
 /** The `data:` payloads of an SSE body, in order. */

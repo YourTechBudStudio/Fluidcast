@@ -2,16 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { renderHandoff, type ConversationEntry } from '@yourtechbudstudio/fluidcast-tool-agent';
-import { forwardToolName } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
-import {
-  brainstormHook,
-  brainstormOpening,
-  brainstormSkill,
-  continueCallLabel,
-  continueMessage,
-  continueStart,
-} from './modes.ts';
+import { brainstormHook, brainstormOpening, brainstormSkill } from './modes.ts';
 
 describe('brainstormHook', () => {
   const conversation: ReadonlyArray<ConversationEntry> = [
@@ -63,21 +55,5 @@ describe('brainstormHook', () => {
       brainstormHook({ conversation: [], rendered: 'LATER', isFirstMessage: false, modifiers: [] }),
       { prompt: 'LATER', modifiers: [] },
     );
-  });
-});
-
-describe('continueStart', () => {
-  it('opens with the message, then the last answer as an answered forward_agent call', () => {
-    assert.deepEqual(continueStart('The answer.'), {
-      message: continueMessage,
-      call: {
-        label: continueCallLabel,
-        tool: forwardToolName,
-        input: {},
-        result: { messages: ['The answer.'] },
-      },
-    });
-    assert.equal(continueMessage, 'Walk me through your last answer.');
-    assert.equal(continueCallLabel, 'Your last answer in this session');
   });
 });

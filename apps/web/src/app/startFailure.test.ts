@@ -5,8 +5,6 @@ import { TransportError } from '@yourtechbudstudio/fluidcast-client';
 
 import { startFailureCopy } from './startFailure';
 
-const noAnswer = 'That session has no answer yet, so there’s nothing to pick up from.';
-
 describe('startFailureCopy', () => {
   it('says what failed for each Claude Code Continue reason', () => {
     const copy = (reason: StartFailed['reason']) =>
@@ -16,7 +14,6 @@ describe('startFailureCopy', () => {
     );
     expect(copy('SessionNotFound')).toBe('No Claude Code session with that ID on this machine.');
     expect(copy('SessionUnreadable')).toBe('Found that session, but couldn’t read its file.');
-    expect(copy('NoAnswer')).toBe(noAnswer);
   });
 
   it('has one line for any Codex session-read failure, and names Codex for a bad ID', () => {
@@ -27,7 +24,6 @@ describe('startFailureCopy', () => {
     );
     expect(copy('SessionNotFound')).toBe('Couldn’t open this Codex session.');
     expect(copy('SessionUnreadable')).toBe('Couldn’t open this Codex session.');
-    expect(copy('NoAnswer')).toBe(noAnswer);
   });
 
   it('shows nothing for SessionActive: the status stream is already switching', () => {

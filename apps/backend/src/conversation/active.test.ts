@@ -126,14 +126,14 @@ describe('ActiveSession', () => {
   });
 
   it('leaves NoSession after a failing build, and closes its scope', async () => {
-    const { build, log } = fakeBuild({ fail: 'NoAnswer' });
+    const { build, log } = fakeBuild({ fail: 'SessionNotFound' });
     await withActive(
       build,
       Effect.gen(function* () {
         const failure = yield* Effect.flip(
           (yield* ActiveSession).start({ mode: 'new', agent: 'claude' }),
         );
-        assert.deepEqual(failure._tag === 'StartFailed' && failure.reason, 'NoAnswer');
+        assert.deepEqual(failure._tag === 'StartFailed' && failure.reason, 'SessionNotFound');
         assert.deepEqual(log.closed, [0]);
         assert.deepEqual(yield* currentStatus, { _tag: 'NoSession' });
       }),

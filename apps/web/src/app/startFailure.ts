@@ -11,8 +11,6 @@ function reasonCopy(reason: StartFailed['reason'], agent: Agent): string {
   switch (reason) {
     case 'InvalidSessionId':
       return `That isn’t a session ID. Paste the UUID ${AGENT_NAME[agent]} shows, like 0199b7e2-4c1d-…`;
-    case 'NoAnswer':
-      return 'That session has no answer yet, so there’s nothing to pick up from.';
     case 'SessionNotFound':
     case 'SessionUnreadable':
       // Codex cannot tell a missing session from an unreadable one, so it has one line for both.

@@ -82,7 +82,7 @@ export type StartRequest = typeof StartRequest.Type;
 
 /** The session could not be started. Identifiers only. */
 export class StartFailed extends Schema.TaggedError<StartFailed>()('StartFailed', {
-  reason: Schema.Literals(['InvalidSessionId', 'SessionNotFound', 'SessionUnreadable', 'NoAnswer']),
+  reason: Schema.Literals(['InvalidSessionId', 'SessionNotFound', 'SessionUnreadable']),
 }) {}
 /** A session is already live: Reset it first. */
 export class SessionActive extends Schema.TaggedError<SessionActive>()('SessionActive', {}) {}

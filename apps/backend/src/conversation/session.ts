@@ -1,4 +1,3 @@
-import { getSessionMessages, type SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Context, Effect, type FileSystem, Layer, type Path, Schema, type Scope } from 'effect';
 import { LanguageModel } from 'effect/ai';
 
@@ -14,33 +13,26 @@ import {
 } from '@yourtechbudstudio/fluidcast-harness';
 import {
   guidedWalkthrough,
+  guidedWalkthroughContinuePrompt,
   guidedWalkthroughProgressPrompt,
   guidedWalkthroughSummaryPrompt,
 } from '@yourtechbudstudio/fluidcast-presets';
 import {
   forwardAgentTool,
+  type Worker,
   type WorkerHandle,
-  type WorkerSetupError,
-  type WorkerType,
 } from '@yourtechbudstudio/fluidcast-tool-agent';
-import {
-  claudeWorker,
-  type ClaudeWorkerOptions,
-} from '@yourtechbudstudio/fluidcast-tool-agent/claude';
-import {
-  type CodexThread,
-  codexWorker,
-  type CodexWorkerOptions,
-  readCodexThread,
-} from '@yourtechbudstudio/fluidcast-tool-agent/codex';
 import { askTool } from '@yourtechbudstudio/fluidcast-tool-ask';
 import { showTool } from '@yourtechbudstudio/fluidcast-tool-show';
 
+import { claudeWorker, type ClaudeWorkerOptions } from '../workers/claude/index.ts';
+import { codexWorker, type CodexWorkerOptions } from '../workers/codex/index.ts';
+import type { WorkerSetupError } from '../workers/shared.ts';
 import { recordedEffort } from './claude-session.ts';
 import type { ClaudeEffort, PresetSection } from './config.ts';
 import { withGenerationLog } from './generation-log.ts';
 import type { LlmConfigs } from './language-model.ts';
-import { brainstormHook, continueStart } from './modes.ts';
+import { brainstormHook } from './modes.ts';
 import { withStructuredOutput } from './structured-output.ts';
 
 /** The conversation slice's resolved config. */
@@ -73,25 +65,20 @@ export interface ConversationConfig {
   readonly generationLog?: string;
 }
 
-/** Where `buildSession` gets the workers and stored sessions; tests pass fakes. */
+/** Where `buildSession` gets the live workers; tests pass fakes. */
 export interface SessionSources {
-  readonly claudeWorker: (options: ClaudeWorkerOptions) => WorkerType;
-  /** Claude Code's stored session messages. */
-  readonly sessionMessages: (sessionId: string) => Promise<ReadonlyArray<SessionMessage>>;
-  readonly codexWorker: (options: CodexWorkerOptions) => WorkerType;
-  /** A stored Codex thread's recorded effort. */
-  readonly readCodexThread: (
-    threadId: string,
-    options: { readonly environment: Readonly<Record<string, string | undefined>> },
-  ) => Effect.Effect<CodexThread, WorkerSetupError>;
+  readonly claudeWorker: (
+    options: ClaudeWorkerOptions,
+  ) => Effect.Effect<Worker, WorkerSetupError, Scope.Scope>;
+  readonly codexWorker: (
+    options: CodexWorkerOptions,
+  ) => Effect.Effect<Worker, WorkerSetupError, Scope.Scope>;
 }
 
-/** The real sources: Claude Code and Codex, and their stored sessions. */
+/** The real sources: Claude Code and Codex live workers. */
 export const referenceSources: SessionSources = {
   claudeWorker,
-  sessionMessages: (sessionId) => getSessionMessages(sessionId),
   codexWorker,
-  readCodexThread,
 };
 
 const isUuid = Schema.is(Schema.String.check(Schema.isUUID()));
@@ -128,26 +115,29 @@ const modelAndEffort = <Effort extends string>(
  */
 export const claudeWorkerOptions = (
   worker: ConversationConfig['worker'],
-  continued?: { readonly effort: ClaudeEffort | undefined },
+  continued?: { readonly sessionId?: string; readonly effort: ClaudeEffort | undefined },
 ): ClaudeWorkerOptions => ({
   cwd: worker.cwd,
   executable: worker.claudeExecutable,
   permissionMode: 'auto',
   environment: worker.environment,
+  ...(continued?.sessionId === undefined ? {} : { sessionId: continued.sessionId }),
   ...modelAndEffort(worker.claude, continued),
 });
 
 /**
- * The Codex worker's options, with `modelAndEffort`. Auto permission mode is the worker type's own.
- * `cwd` is always passed, but a resumed worker runs in its recorded directory.
+ * The Codex worker's options: a new session gets the configured model and effort; a continued
+ * session gets `sessionId`, no model (the thread keeps its own), and the configured effort as the
+ * fallback when the stored thread recorded none.
  */
 export const codexWorkerOptions = (
   worker: ConversationConfig['worker'],
-  continued?: { readonly effort: string | undefined },
+  sessionId?: string,
 ): CodexWorkerOptions => ({
   cwd: worker.cwd,
   environment: worker.environment,
-  ...modelAndEffort(worker.codex, continued),
+  ...(sessionId === undefined ? {} : { sessionId }),
+  ...modelAndEffort(worker.codex, sessionId === undefined ? undefined : { effort: undefined }),
 });
 
 /** The tools the reference session registers, in prompt order: Show, Ask and Forward Agent. */
@@ -160,15 +150,13 @@ export const referenceTools = (forward: Tool): ReadonlyArray<Tool> => [
 /**
  * The Harness session config: the Guided Walkthrough preset in the configured profile and voice,
  * plus the speech format and tools. The preset is the only source of instructions, examples and
- * speakers. A continued session adds Continue's preloaded start, with its stored last `answer` as
- * an answered `forward_agent` call. `history`, when set, turns on history summaries with the
- * preset's summary prompt.
+ * speakers. Continuation starts are supplied by the Forward Agent tool via `tool.initialStart`.
+ * `history`, when set, turns on history summaries with the preset's summary prompt.
  */
 export const referenceSessionConfig = (
   preset: PresetSection,
   speechFormat: AudioFormat,
   tools: ReadonlyArray<Tool>,
-  continued?: { readonly answer: string },
   history?: ConversationConfig['history'],
 ): SessionConfig => {
   const walkthrough = guidedWalkthrough(preset);
@@ -176,7 +164,6 @@ export const referenceSessionConfig = (
     ...walkthrough,
     speechFormat,
     tools,
-    ...(continued && { start: continueStart(continued.answer) }),
     ...(history && {
       history: {
         compaction: {
@@ -226,11 +213,11 @@ export interface BuiltSession {
 }
 
 /**
- * Builds one session in the current scope: the worker first, so the Harness is torn down first.
- * `request.agent` picks the worker type; this is the one place that maps an agent to one, and
- * everything from the Forward Agent tool on is agent-neutral. A new brainstorm gets a fresh worker
- * with the brainstorming hook; a continued one resumes the agent's stored session, with the last
- * answer its worker read on attaching as the preloaded start's context (`NoAnswer` without one).
+ * Builds one session in the current scope: the live worker first, then `forwardAgentTool`, then the
+ * Harness session so teardown runs in reverse order. `request.agent` picks the worker; everything
+ * from `forwardAgentTool` on is agent-neutral. A new brainstorm gets a fresh worker with the
+ * brainstorming hook; Continue resumes a stored session, and `forwardAgentTool` derives `ready` vs
+ * `idle` startup automatically from the worker's initial snapshot.
  */
 export const buildSession = (
   config: ConversationConfig,
@@ -253,40 +240,24 @@ export const buildSession = (
     const model = yield* Effect.context<LanguageModel.LanguageModel>();
     const summaryModel = yield* SummaryModel;
     const progress = { prompt: guidedWalkthroughProgressPrompt };
-    const continued =
+    const worker =
       request.mode === 'continue'
-        ? yield* openStoredSession(config.worker, request.agent, request.sessionId, sources)
-        : undefined;
-    const forward = yield* (
-      continued === undefined
-        ? forwardAgentTool({
-            worker: newWorker(config.worker, request.agent, sources),
-            hook: brainstormHook,
-            progress,
-          })
-        : // Continue resumes the original session, not a fork. Forking would be this backend's
-          // choice: the Agent tool always continues the session it is given.
-          forwardAgentTool({
-            worker: continued.worker,
-            session: { sessionId: continued.sessionId },
-            progress,
-          })
-    ).pipe(
+        ? yield* openStoredWorker(config.worker, request.agent, request.sessionId, sources)
+        : yield* openNewWorker(config.worker, request.agent, sources);
+    const forward = yield* forwardAgentTool({
+      worker,
+      ...(request.mode === 'new' ? { hook: brainstormHook } : {}),
+      progress,
+      continuePrompt: guidedWalkthroughContinuePrompt,
+    }).pipe(
       Effect.provideContext(model),
       Effect.provideService(SummaryModel, summaryModel),
-      Effect.mapError((error) => new StartFailed({ reason: error.reason })),
+      Effect.mapError(() => new StartFailed({ reason: 'SessionUnreadable' })),
     );
-    // The answer replayed is the one the worker read when it attached the session it resumes, so
-    // the walkthrough and the worker's transcript come from one read.
-    const answer = forward.worker.lastAnswer;
-    if (continued !== undefined && answer === undefined) {
-      return yield* Effect.fail(new StartFailed({ reason: 'NoAnswer' }));
-    }
     const sessionConfig = referenceSessionConfig(
       config.preset,
       speechFormat,
       referenceTools(forward.tool),
-      continued && answer !== undefined ? { answer } : undefined,
       config.history,
     );
     // These layers must be built fresh for each start: layers are memoized by identity, so hoisting
@@ -304,32 +275,27 @@ export const buildSession = (
     return { session: Context.get(context, Session), worker: forward.worker };
   });
 
-/** A new session's worker type for `agent`, with the configured model and effort. */
-const newWorker = (
+/** Creates a fresh live worker for `agent`, with the configured model and effort. */
+const openNewWorker = (
   worker: ConversationConfig['worker'],
   agent: Agent,
   sources: SessionSources,
-): WorkerType =>
-  agent === 'claude'
+): Effect.Effect<Worker, StartFailed, Scope.Scope> =>
+  (agent === 'claude'
     ? sources.claudeWorker(claudeWorkerOptions(worker))
-    : sources.codexWorker(codexWorkerOptions(worker));
-
-/** A stored session to continue: its ID, and the worker type that resumes it. */
-interface StoredSession {
-  readonly sessionId: string;
-  readonly worker: WorkerType;
-}
+    : sources.codexWorker(codexWorkerOptions(worker))
+  ).pipe(Effect.mapError((error) => new StartFailed({ reason: error.reason })));
 
 /**
- * The stored session of `agent` to continue, with its validated ID. Logs identifiers and reason
- * tags only, never message content.
+ * Validates `rawId` and opens a resumed live worker for `agent`. Logs identifiers and reason tags
+ * only, never message content.
  */
-const openStoredSession = (
+const openStoredWorker = (
   worker: ConversationConfig['worker'],
   agent: Agent,
   rawId: string,
   sources: SessionSources,
-): Effect.Effect<StoredSession, StartFailed, FileSystem.FileSystem | Path.Path> =>
+): Effect.Effect<Worker, StartFailed, Scope.Scope | FileSystem.FileSystem | Path.Path> =>
   Effect.gen(function* () {
     const sessionId = parseSessionId(rawId);
     if (sessionId === undefined) {
@@ -340,48 +306,37 @@ const openStoredSession = (
       : openCodexSession(worker, sessionId, sources);
   });
 
-/** A stored Claude Code session that has messages, and its recorded effort. */
+/** Opens a resumed Claude Code worker with its recorded effort (or configured fallback). */
 const openClaudeSession = (
   worker: ConversationConfig['worker'],
   sessionId: string,
   sources: SessionSources,
 ) =>
   Effect.gen(function* () {
-    const messages = yield* Effect.tryPromise(() => sources.sessionMessages(sessionId)).pipe(
-      Effect.mapError(() => new StartFailed({ reason: 'SessionUnreadable' })),
-    );
-    if (messages.length === 0) {
-      return yield* Effect.fail(new StartFailed({ reason: 'SessionNotFound' }));
-    }
     const effort = yield* recordedEffort(worker.claudeConfigDir, sessionId);
     if (effort._tag === 'Failure') {
       yield* Effect.logInfo('continue: no recorded effort').pipe(
         Effect.annotateLogs({ agent: 'claude', sessionId, reason: effort.failure }),
       );
     }
-    const continued = { effort: effort._tag === 'Success' ? effort.success : undefined };
-    return {
+    const continued = {
       sessionId,
-      worker: sources.claudeWorker(claudeWorkerOptions(worker, continued)),
+      effort: effort._tag === 'Success' ? effort.success : undefined,
     };
+    return yield* sources
+      .claudeWorker(claudeWorkerOptions(worker, continued))
+      .pipe(Effect.mapError((error) => new StartFailed({ reason: error.reason })));
   });
 
 /**
- * A stored Codex thread: its recorded effort, read through a short-lived
- * app-server. Any read failure is `SessionUnreadable` (the reader logs Codex's error); Codex has no
- * stable not-found code.
+ * Opens a resumed Codex worker: reads the stored thread's directory, recorded effort, and history
+ * in a single short-lived app-server. Any read failure is `SessionUnreadable`.
  */
 const openCodexSession = (
   worker: ConversationConfig['worker'],
   sessionId: string,
   sources: SessionSources,
 ) =>
-  Effect.gen(function* () {
-    const thread = yield* sources
-      .readCodexThread(sessionId, { environment: worker.environment })
-      .pipe(Effect.mapError((error) => new StartFailed({ reason: error.reason })));
-    return {
-      sessionId,
-      worker: sources.codexWorker(codexWorkerOptions(worker, { effort: thread.effort })),
-    };
-  });
+  sources
+    .codexWorker(codexWorkerOptions(worker, sessionId))
+    .pipe(Effect.mapError((error) => new StartFailed({ reason: error.reason })));

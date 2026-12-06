@@ -12,21 +12,17 @@ import type { StartRequest } from '@fluidcast/app-contract';
 import { checkTools, outputJsonSchema } from '@yourtechbudstudio/fluidcast-core/generation';
 import { SpeechSynthesizer } from '@yourtechbudstudio/fluidcast-core/speech';
 import { derivePhase } from '@yourtechbudstudio/fluidcast-harness/protocol';
-import { guidedWalkthrough } from '@yourtechbudstudio/fluidcast-presets';
+import {
+  guidedWalkthrough,
+  guidedWalkthroughContinuePrompt,
+} from '@yourtechbudstudio/fluidcast-presets';
 import { forwardAgentTool } from '@yourtechbudstudio/fluidcast-tool-agent';
 import { forwardToolName } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 import { askToolName } from '@yourtechbudstudio/fluidcast-tool-ask/schema';
 import { showTool } from '@yourtechbudstudio/fluidcast-tool-show';
 import { showToolName } from '@yourtechbudstudio/fluidcast-tool-show/schema';
 
-import {
-  conversationConfig,
-  fakeSources,
-  storedMessage,
-  unusedModel,
-  voiceModels,
-} from './fixtures.test.ts';
-import { continueCallLabel, continueMessage, continueStart } from './modes.ts';
+import { conversationConfig, fakeSources, unusedModel, voiceModels } from './fixtures.test.ts';
 import {
   buildSession,
   claudeWorkerOptions,
@@ -46,9 +42,8 @@ describe('referenceTools', () => {
     // Building the Forward Agent tool spawns nothing: the worker connects on its first message.
     const tools = await Effect.runPromise(
       Effect.gen(function* () {
-        const forward = yield* forwardAgentTool({
-          worker: referenceSources.claudeWorker(claudeWorkerOptions(worker)),
-        });
+        const liveWorker = yield* referenceSources.claudeWorker(claudeWorkerOptions(worker));
+        const forward = yield* forwardAgentTool({ worker: liveWorker });
         return referenceTools(forward.tool);
       }).pipe(Effect.provideServiceEffect(LanguageModel.LanguageModel, unusedModel), Effect.scoped),
     );
@@ -88,7 +83,7 @@ describe('buildSession', () => {
 
   /**
    * Builds `starts` sessions in one scope over a provided model that counts its builds, and returns
-   * the count and the sessions. The fake worker type spawns nothing.
+   * the count and the sessions. The fake worker spawns nothing.
    */
   const builds = (
     conversation: ConversationConfig,
@@ -117,8 +112,8 @@ describe('buildSession', () => {
     );
   };
 
-  /** The first snapshot's state of a built session. */
-  const snapshot = (
+  /** The initial state of a built session, probed via `Session.state`. */
+  const initialState = (
     request: StartRequest,
     sources: SessionSources,
     conversation: ConversationConfig = conversationConfig(),
@@ -126,11 +121,7 @@ describe('buildSession', () => {
     Effect.runPromise(
       Effect.gen(function* () {
         const built = yield* buildSession(conversation, 'opus', request, sources);
-        const first = yield* Stream.runHead(built.session.subscribe());
-        if (first._tag === 'None' || first.value._tag !== 'Snapshot') {
-          return assert.fail('expected a snapshot');
-        }
-        return first.value.state;
+        return yield* built.session.state;
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -167,11 +158,6 @@ describe('buildSession', () => {
     sessionId: ` ${storedId} `,
   } as const;
   const codexContinue = { ...continueRequest, agent: 'codex' } as const;
-  const thread = { model: 'gpt-x', effort: undefined, lastAnswer: 'The Codex answer.' };
-  const stored = [
-    storedMessage('user', 'Question'),
-    storedMessage('assistant', [{ type: 'text', text: 'The answer.' }]),
-  ];
 
   it('uses the one provided model for the Harness and the Forward Agent tool', async () => {
     assert.equal((await builds(config())).count, 1);
@@ -225,35 +211,43 @@ describe('buildSession', () => {
   });
 
   it('gives a new Codex brainstorm a fresh Codex worker with its workers model and effort', async () => {
-    const { sources, workers, codexWorkers, threadReads } = fakeSources({});
+    const { sources, workers, codexWorkers } = fakeSources({});
     const conversation = conversationConfig({
       worker: { ...worker, codex: { model: 'gpt-x', effort: 'ultra' } },
     });
     await builds(conversation, 1, { mode: 'new', agent: 'codex' }, sources);
     assert.deepEqual(workers, []);
-    assert.deepEqual(threadReads, []);
     assert.deepEqual(codexWorkers, [
       { cwd: worker.cwd, environment: worker.environment, model: 'gpt-x', effort: 'ultra' },
     ]);
   });
 
-  it("snapshots a continued session ready, with the worker's attached last answer as the preloaded answered call", async () => {
-    // The attach's answer, not one read separately from the stored messages.
-    const { sources, workers } = fakeSources({ messages: stored, answer: 'The attached answer.' });
-    const state = await snapshot(continueRequest, sources);
+  it('opens a continued Claude session in ready phase with the last answer as a preloaded answered call', async () => {
+    const { sources, workers } = fakeSources({ answer: 'The attached answer.' });
+    const state = await initialState(continueRequest, sources);
     assert.equal(derivePhase(state), 'ready');
     assert.deepEqual(state.actions, []);
-    assert.equal(state.start?.message.text, continueMessage);
+    assert.equal(state.start?.message.text, guidedWalkthroughContinuePrompt);
     assert.equal(state.start?.context, null);
-    assert.equal(state.start?.call?.label, continueCallLabel);
     assert.equal(state.start?.call?.call.tool, 'forward_agent');
     assert.deepEqual(state.start?.call?.result.result, { messages: ['The attached answer.'] });
     // No effort is recorded under the fake config directory, and none is configured.
-    assert.deepEqual(workers, [claudeWorkerOptions(worker, { effort: undefined })]);
+    assert.deepEqual(workers, [
+      claudeWorkerOptions(worker, { sessionId: storedId, effort: undefined }),
+    ]);
     assert.equal('model' in workers[0]!, false);
   });
 
-  it("resumes with the session's recorded effort", async () => {
+  it('opens a continued Claude session with no answer cleanly in idle phase', async () => {
+    const { sources } = fakeSources({
+      history: [{ _tag: 'prompt', parentToolUseId: null, text: 'Question', isMeta: false }],
+    });
+    const state = await initialState(continueRequest, sources);
+    assert.equal(derivePhase(state), 'idle');
+    assert.equal(state.start, null);
+  });
+
+  it("resumes Claude with the session's recorded effort", async () => {
     const claudeConfigDir = mkdtempSync(join(tmpdir(), 'fluidcast-claude-'));
     try {
       mkdirSync(join(claudeConfigDir, 'projects', 'p'), { recursive: true });
@@ -261,11 +255,12 @@ describe('buildSession', () => {
         join(claudeConfigDir, 'projects', 'p', `${storedId}.jsonl`),
         JSON.stringify({ type: 'assistant', effort: 'max' }),
       );
-      const { sources, workers } = fakeSources({ messages: stored, answer: 'The answer.' });
+      const { sources, workers } = fakeSources({ answer: 'The answer.' });
       const conversation = conversationConfig({
         worker: { ...worker, claude: { model: 'opus', effort: 'low' }, claudeConfigDir },
       });
       await builds(conversation, 1, continueRequest, sources);
+      assert.equal(workers[0]?.sessionId, storedId);
       assert.equal(workers[0]?.effort, 'max');
       assert.equal('model' in workers[0]!, false);
     } finally {
@@ -273,80 +268,58 @@ describe('buildSession', () => {
     }
   });
 
-  it('continues a Codex thread: its last answer preloaded, read with the worker environment', async () => {
-    const { sources, workers, codexWorkers, threadReads } = fakeSources({ thread });
+  it('continues a Codex thread in ready phase with its last answer preloaded', async () => {
+    const { sources, workers, codexWorkers } = fakeSources({ answer: 'The Codex answer.' });
     const conversation = conversationConfig({
-      worker: { ...worker, environment: { PATH: '/bin' } },
+      worker: {
+        ...worker,
+        environment: { PATH: '/bin' },
+        codex: { model: 'gpt-y', effort: 'low' },
+      },
     });
-    const state = await snapshot(codexContinue, sources, conversation);
+    const state = await initialState(codexContinue, sources, conversation);
     assert.equal(derivePhase(state), 'ready');
+    assert.equal(state.start?.message.text, guidedWalkthroughContinuePrompt);
     assert.deepEqual(state.start?.call?.result.result, { messages: ['The Codex answer.'] });
-    assert.deepEqual(threadReads, [{ threadId: storedId, environment: { PATH: '/bin' } }]);
     assert.deepEqual(workers, []);
-    // No model, even though the thread reports one: the resumed thread keeps its own.
-    assert.deepEqual(codexWorkers, [{ cwd: worker.cwd, environment: { PATH: '/bin' } }]);
+    // Resumed thread gets sessionId, no model, and configured effort as fallback.
+    assert.deepEqual(codexWorkers, [
+      { cwd: worker.cwd, environment: { PATH: '/bin' }, sessionId: storedId, effort: 'low' },
+    ]);
   });
 
-  it('resumes a Codex thread with its recorded effort, else the configured one', async () => {
-    const conversation = conversationConfig({
-      worker: { ...worker, codex: { model: 'gpt-y', effort: 'low' } },
-    });
-    const recorded = fakeSources({ thread: { ...thread, effort: 'xhigh' } });
-    await builds(conversation, 1, codexContinue, recorded.sources);
-    assert.deepEqual(
-      recorded.codexWorkers.map((options) => [options.model, options.effort]),
-      [[undefined, 'xhigh']],
-    );
-    const fallback = fakeSources({ thread });
-    await builds(conversation, 1, codexContinue, fallback.sources);
-    assert.deepEqual(
-      fallback.codexWorkers.map((options) => [options.model, options.effort]),
-      [[undefined, 'low']],
-    );
+  it('opens a continued Codex thread with no answer cleanly in idle phase', async () => {
+    const { sources } = fakeSources({ history: [] });
+    const state = await initialState(codexContinue, sources);
+    assert.equal(derivePhase(state), 'idle');
+    assert.equal(state.start, null);
   });
 
   it('maps each Codex Continue failure to its reason', async () => {
     const cases = [
-      [{ ...codexContinue, sessionId: 'nope' }, fakeSources({ thread }), 'InvalidSessionId'],
-      [codexContinue, fakeSources({ thread: 'fail' }), 'SessionUnreadable'],
-      [codexContinue, fakeSources({ thread: { ...thread, lastAnswer: undefined } }), 'NoAnswer'],
-      [
-        codexContinue,
-        fakeSources({ thread, attachFailure: 'SessionUnreadable' }),
-        'SessionUnreadable',
-      ],
+      [{ ...codexContinue, sessionId: 'nope' }, fakeSources({}), 'InvalidSessionId'],
+      [codexContinue, fakeSources({ attachFailure: 'SessionUnreadable' }), 'SessionUnreadable'],
     ] as const;
-    for (const [request, { sources, threadReads }, reason] of cases) {
+    for (const [request, { sources, codexWorkers }, reason] of cases) {
       assert.equal(await failureOf(request, sources), reason);
-      // An invalid ID never reaches the reader.
-      if (reason === 'InvalidSessionId') assert.deepEqual(threadReads, []);
+      // An invalid ID never reaches the worker factory.
+      if (reason === 'InvalidSessionId') assert.deepEqual(codexWorkers, []);
     }
   });
 
-  it('maps each Continue failure to its reason', async () => {
+  it('maps each Claude Continue failure to its reason', async () => {
     const cases = [
       [
         { mode: 'continue', agent: 'claude', sessionId: 'nope' },
-        fakeSources({ messages: stored }),
+        fakeSources({}),
         'InvalidSessionId',
       ],
-      [continueRequest, fakeSources({ messages: [] }), 'SessionNotFound'],
-      [continueRequest, fakeSources({ messages: 'throw' }), 'SessionUnreadable'],
-      // The attach read no answer.
-      [continueRequest, fakeSources({ messages: [storedMessage('user', 'Question')] }), 'NoAnswer'],
-      [
-        continueRequest,
-        fakeSources({ messages: stored, attachFailure: 'SessionNotFound' }),
-        'SessionNotFound',
-      ],
-      [
-        continueRequest,
-        fakeSources({ messages: stored, attachFailure: 'SessionUnreadable' }),
-        'SessionUnreadable',
-      ],
+      [continueRequest, fakeSources({ attachFailure: 'SessionNotFound' }), 'SessionNotFound'],
+      [continueRequest, fakeSources({ attachFailure: 'SessionUnreadable' }), 'SessionUnreadable'],
     ] as const;
-    for (const [request, { sources }, reason] of cases) {
+    for (const [request, { sources, workers }, reason] of cases) {
       assert.equal(await failureOf(request, sources), reason);
+      if (reason === 'InvalidSessionId') assert.deepEqual(workers, []);
     }
   });
 });
@@ -379,13 +352,15 @@ describe('claudeWorkerOptions', () => {
     assert.deepEqual(claudeWorkerOptions(worker), base);
   });
 
-  it('gives a continued session no model, and its recorded effort, else the configured one', () => {
-    assert.deepEqual(claudeWorkerOptions(configured, { effort: 'max' }), {
+  it('gives a continued session its sessionId, no model, and its recorded effort, else the configured one', () => {
+    assert.deepEqual(claudeWorkerOptions(configured, { sessionId: 's1', effort: 'max' }), {
       ...base,
+      sessionId: 's1',
       effort: 'max',
     });
-    assert.deepEqual(claudeWorkerOptions(configured, { effort: undefined }), {
+    assert.deepEqual(claudeWorkerOptions(configured, { sessionId: 's1', effort: undefined }), {
       ...base,
+      sessionId: 's1',
       effort: 'high',
     });
     assert.deepEqual(claudeWorkerOptions(worker, { effort: undefined }), base);
@@ -401,16 +376,13 @@ describe('codexWorkerOptions', () => {
     assert.deepEqual(codexWorkerOptions(worker), base);
   });
 
-  it('gives a continued session no model, and its recorded effort, else the configured one', () => {
-    assert.deepEqual(codexWorkerOptions(configured, { effort: 'minimal' }), {
+  it('gives a continued session its sessionId, no model, and the configured effort as fallback', () => {
+    assert.deepEqual(codexWorkerOptions(configured, 't1'), {
       ...base,
-      effort: 'minimal',
-    });
-    assert.deepEqual(codexWorkerOptions(configured, { effort: undefined }), {
-      ...base,
+      sessionId: 't1',
       effort: 'ultra',
     });
-    assert.deepEqual(codexWorkerOptions(worker, { effort: undefined }), base);
+    assert.deepEqual(codexWorkerOptions(worker, 't1'), { ...base, sessionId: 't1' });
   });
 });
 
@@ -419,7 +391,7 @@ describe('referenceSessionConfig', () => {
   const tools = [showTool()];
   const voice = { name: 'alloy', instructions: 'calm' };
 
-  it('takes the instructions, examples, speakers and reminders from the configured profile', () => {
+  it('takes the instructions, examples, speakers and reminders from the configured profile, with no start override', () => {
     for (const profile of ['compact', 'detailed'] as const) {
       const session = referenceSessionConfig({ profile, voice }, 'opus', tools);
       const preset = guidedWalkthrough({ profile, voice });
@@ -427,19 +399,6 @@ describe('referenceSessionConfig', () => {
       assert.equal(session.reminders, preset.reminders);
       assert.equal(session.start, undefined);
     }
-  });
-
-  it("adds Continue's preloaded start for a continued session, and keeps the preset's reminders", () => {
-    const session = referenceSessionConfig({ voice }, 'opus', tools, { answer: 'The answer.' });
-    const preset = guidedWalkthrough({ voice });
-    assert.deepEqual(session.start, continueStart('The answer.'));
-    assert.equal(session.start?.message, continueMessage);
-    assert.equal(session.reminders, preset.reminders);
-    // Everything else is the preset's.
-    assert.deepEqual(
-      { ...session, start: undefined },
-      { ...preset, speechFormat: 'opus', tools, start: undefined },
-    );
   });
 
   it('carries worked examples with the detailed profile (the default) and none with compact', () => {
