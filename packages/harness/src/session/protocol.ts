@@ -83,8 +83,9 @@ export const PendingStart = Schema.Struct({
 export type PendingStart = typeof PendingStart.Type;
 
 /**
- * A submitted preloaded start, kept for clients after its actions joined the log: its message, the
- * label of its context or answered call, and the answered call's handle.
+ * A submitted or active initial start, kept for clients after its actions joined the log: its
+ * message, the label of its context or initial call, and the initial call's handle (whether
+ * already answered or still executing).
  */
 export const SubmittedStart = Schema.Struct({
   messageId: ActionId,
@@ -105,7 +106,8 @@ export type SubmittedStart = typeof SubmittedStart.Type;
  * - `pendingProgress` holds at most one progress update per open execution, the latest, kept while
  *   it could not be used (paused, or replacing one kept earlier). Submitted just before the results.
  * - `start` is a preloaded start waiting for `Start`. Like `pendingResults`, it is beside the log
- *   until submitted. `started` then records it, so clients can still tell its actions apart.
+ *   until submitted. `started` records a submitted preloaded start or an active initial start, so
+ *   clients can still tell its actions apart.
  * - `paused` holds presentation and new iterations (`Pause`, `Play`). Running generation and tools
  *   continue. Orthogonal to the phase.
  * - `speakers` and `speech` are fixed by the session's config and never change.
@@ -501,3 +503,23 @@ export const controls = (state: SessionState): Controls => {
     send: canSend(state),
   };
 };
+
+/** Non-disruptive read-only activity summary derived from `SessionState`. */
+export interface SessionActivity {
+  readonly playing: boolean;
+  readonly generating: boolean;
+  readonly waitingOnUser: boolean;
+  readonly runningTool: boolean;
+  readonly paused: boolean;
+  readonly halted: boolean;
+}
+
+/** Derives live session activity from `state`. */
+export const sessionActivity = (state: SessionState): SessionActivity => ({
+  playing: state.playback !== null && !state.paused,
+  generating: state.generation === 'running',
+  waitingOnUser: blockingExecution(state) !== undefined,
+  runningTool: state.executions.length > 0,
+  paused: state.paused,
+  halted: isHalted(state),
+});

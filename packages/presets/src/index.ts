@@ -1,5 +1,6 @@
 export {
   guidedWalkthrough,
+  guidedWalkthroughContinuePrompt,
   guidedWalkthroughProgressPrompt,
   guidedWalkthroughSummaryPrompt,
   type GuidedWalkthroughOptions,

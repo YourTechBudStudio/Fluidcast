@@ -48,6 +48,11 @@ export const guidedWalkthrough = (options: GuidedWalkthroughOptions): Preset => 
 };
 
 /**
+ * The default user message when continuing an existing worker session in the Guided Walkthrough.
+ */
+export const guidedWalkthroughContinuePrompt = 'Walk me through your last answer.';
+
+/**
  * The progress writer's system prompt for the Forward Agent tool's `progress.prompt`: what the
  * agent is doing, in the voice's first person.
  */

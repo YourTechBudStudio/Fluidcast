@@ -6,5 +6,6 @@ export {
   type CallAssignment,
   type InvocationContext,
   type Tool,
+  type ToolInitialStart,
   type ToolPolicy,
 } from './tool.ts';

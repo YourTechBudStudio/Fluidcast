@@ -50,6 +50,32 @@ export interface InvocationContext<Command> {
 }
 
 /**
+ * An initial start a tool supplies when `SessionConfig.start` is absent:
+ * - `ready`: waits in phase `ready` until `Start` or `Play` submits its message and answered call.
+ * - `active`: opens immediately with `[message, tool_call]` in the log and `call_1` executing via
+ *   `tool.run` under the supplied `executionId` (skipping `assign`).
+ */
+export type ToolInitialStart<Input = any, Result = any> =
+  | {
+      readonly mode: 'ready';
+      readonly message: string;
+      readonly call: {
+        readonly label: string;
+        readonly input: Input;
+        readonly result: Result;
+      };
+    }
+  | {
+      readonly mode: 'active';
+      readonly message: string;
+      readonly call: {
+        readonly label: string;
+        readonly input: Input;
+        readonly executionId: ExecutionId;
+      };
+    };
+
+/**
  * A tool the Harness can execute: Core's model-facing `ToolDefinition` plus execution. Tool
  * packages export a factory returning one; the Harness never branches on a tool's name.
  */
@@ -63,6 +89,11 @@ export interface Tool<Input = any, Result = any, Command = any> extends ToolDefi
    */
   readonly command?: (input: Input) => Schema.Codec<Command, Schema.Json>;
   readonly policy: ToolPolicy;
+  /**
+   * Optional initial start supplied by this tool when `SessionConfig.start` is absent. At most one
+   * registered tool may declare it.
+   */
+  readonly initialStart?: ToolInitialStart<Input, Result>;
   /**
    * Which execution a newly reached call belongs to: `call.executionId` (a new one) or one of this
    * tool's open executions, which the call then joins, so that execution's one outcome completes it

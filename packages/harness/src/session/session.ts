@@ -16,6 +16,7 @@ import {
   Schema,
   Semaphore,
   Stream,
+  SubscriptionRef,
 } from 'effect';
 import { LanguageModel } from 'effect/ai';
 
@@ -75,6 +76,7 @@ import {
   ToolCommandRejected,
   type Command,
   type PendingCall,
+  type PendingStart,
   type SessionEvent,
   type SessionState,
   type SubscriptionMessage,
@@ -94,6 +96,13 @@ export class Session extends Context.Service<
      * outcomes wait to be submitted.
      */
     readonly subscribe: () => Stream.Stream<SubscriptionMessage>;
+    /** The current session state, read without subscribing to playback. */
+    readonly state: Effect.Effect<SessionState>;
+    /**
+     * Multi-subscriber read-only stream of session states, starting with the current state and
+     * emitting every subsequent transition in event order without affecting `subscribe()`.
+     */
+    readonly states: Stream.Stream<SessionState>;
     /** Applies one command. Commands are applied one at a time. */
     readonly command: (
       command: Command,
@@ -165,17 +174,7 @@ export const make = (config: SessionConfig) =>
         throw new Error(`Tool "${tool.name}" assigns calls, so it must not replay`);
       }
     }
-    const preloaded = config.start;
-    if (
-      preloaded !== undefined &&
-      (preloaded.message.trim() === '' ||
-        preloaded.context?.label.trim() === '' ||
-        preloaded.call?.label.trim() === '')
-    ) {
-      throw new Error('A preloaded start needs a message, and a label for its context and call');
-    }
-    const preloadedCall =
-      preloaded?.call === undefined ? null : answeredCall(config.tools, preloaded.call);
+    const initial = resolveInitialStart(config.tools, config.start);
     const languageModel = yield* LanguageModel.LanguageModel;
     const helperModel = yield* summaryModel;
     const synthesizer = yield* SpeechSynthesizer;
@@ -186,9 +185,9 @@ export const make = (config: SessionConfig) =>
     // changes. Every event is applied to `state` and offered to the subscriber inside it, so both
     // see the same order.
     const lock = yield* Semaphore.make(1);
-    const state = yield* Ref.make<SessionState>({
-      actions: [],
-      cursor: 0,
+    const state = yield* SubscriptionRef.make<SessionState>({
+      actions: initial.kind === 'active' ? [initial.message, initial.call] : [],
+      cursor: initial.kind === 'active' ? 2 : 0,
       generation: 'idle',
       playback: null,
       executions: [],
@@ -196,18 +195,11 @@ export const make = (config: SessionConfig) =>
       pendingProgress: [],
       replay: null,
       // Its action IDs are assigned once, so the preloaded message keeps its ID in the log.
-      start:
-        preloaded === undefined
-          ? null
-          : {
-              message: { type: 'user_message', id: makeActionId(), text: preloaded.message },
-              context:
-                preloaded.context === undefined
-                  ? null
-                  : { type: 'context', id: makeActionId(), ...preloaded.context },
-              call: preloadedCall,
-            },
-      started: null,
+      start: initial.kind === 'ready' ? initial.start : null,
+      started:
+        initial.kind === 'active'
+          ? { messageId: initial.message.id, label: initial.label, handle: initial.call.handle }
+          : null,
       paused: false,
       speakers: config.speakers.map(({ id, name }) => ({ id, name })),
       speech: { mimeType: audioMimeType[config.speechFormat] },
@@ -232,8 +224,8 @@ export const make = (config: SessionConfig) =>
     // The summary in flight, by the episode it starts, and the one ready for the next iteration.
     let summaryFrom: ActionId | undefined;
     let summaryReady: { readonly from: ActionId; readonly text: string } | undefined;
-    // Monotonic: trimmed handles are never reused. A preloaded call holds `call_1`.
-    const nextHandle = yield* Ref.make(preloadedCall === null ? 0 : 1);
+    // Monotonic: trimmed handles are never reused. An initial call holds `call_1`.
+    const nextHandle = yield* Ref.make<number>(initial.usedHandles);
     const running = new Map<ExecutionId, Running>();
     const profiles = config.speakers.map(({ id, name, personality }) => ({
       id,
@@ -255,7 +247,7 @@ export const make = (config: SessionConfig) =>
     /** Applies the event with the shared reducer and delivers it to the subscriber, if any. */
     const emit = (event: SessionEvent) =>
       Effect.gen(function* () {
-        yield* Ref.update(state, (current) => reduce(current, event));
+        yield* SubscriptionRef.update(state, (current) => reduce(current, event));
         const queue = yield* Ref.get(subscriber);
         if (queue !== undefined) yield* Queue.offer(queue, event);
       });
@@ -269,7 +261,7 @@ export const make = (config: SessionConfig) =>
      * authorized: never while paused, or with nobody subscribed to play it.
      */
     const requestPlayback = Effect.gen(function* () {
-      const latest = yield* Ref.get(state);
+      const latest = yield* SubscriptionRef.get(state);
       const current = currentAction(latest);
       if (current?.type !== 'speak' || latest.paused || !(yield* subscribed)) return;
       yield* emit({
@@ -281,7 +273,7 @@ export const make = (config: SessionConfig) =>
 
     /** Requests playback of the presented speak if it has none outstanding. */
     const keepPlaying = Effect.gen(function* () {
-      const current = yield* Ref.get(state);
+      const current = yield* SubscriptionRef.get(state);
       const action = currentAction(current);
       if (action === undefined || current.playback?.actionId === action.id) return;
       yield* requestPlayback;
@@ -294,7 +286,7 @@ export const make = (config: SessionConfig) =>
      * speak's playback is kept requested.
      */
     const settle = Effect.gen(function* () {
-      const current = yield* Ref.get(state);
+      const current = yield* SubscriptionRef.get(state);
       if (current.paused) return;
       if (current.replay !== null) return yield* keepPlaying;
       yield* settleFrom(current.cursor);
@@ -311,7 +303,7 @@ export const make = (config: SessionConfig) =>
       Effect.gen(function* () {
         let position = from;
         for (;;) {
-          const current = yield* Ref.get(state);
+          const current = yield* SubscriptionRef.get(state);
           while (
             position < current.actions.length &&
             current.actions[position]?.type !== 'speak' &&
@@ -343,7 +335,7 @@ export const make = (config: SessionConfig) =>
           const { tool, input } = decoded.success;
           const proposed = ExecutionId.make(uuidv7());
           if (pass === 'first' && tool.assign !== undefined) {
-            const current = yield* Ref.get(state);
+            const current = yield* SubscriptionRef.get(state);
             const assigned = yield* Effect.exit(
               Effect.suspend(() =>
                 tool.assign!(input, { handle: call.handle, state: current, executionId: proposed }),
@@ -456,7 +448,7 @@ export const make = (config: SessionConfig) =>
         if (entry === undefined) return;
         running.delete(executionId);
         const { tool } = entry;
-        const current = yield* Ref.get(state);
+        const current = yield* SubscriptionRef.get(state);
         // Read before `ToolCompleted` removes the execution: its handles live only in the state.
         const handles = current.executions.find(
           (execution) => execution.executionId === executionId,
@@ -530,7 +522,7 @@ export const make = (config: SessionConfig) =>
      * not a fault. Non-blocking executions, such as a running worker, continue.
      */
     const cancelBlocking = Effect.gen(function* () {
-      const current = yield* Ref.get(state);
+      const current = yield* SubscriptionRef.get(state);
       for (const execution of current.executions.filter((candidate) => candidate.blocking)) {
         const entry = running.get(execution.executionId);
         running.delete(execution.executionId);
@@ -555,7 +547,7 @@ export const make = (config: SessionConfig) =>
         // Waits for the iteration to end. Its appends wait on the lock interruptibly, so an
         // interrupted iteration can never append.
         yield* FiberHandle.clear(generation);
-        const current = yield* Ref.get(state);
+        const current = yield* SubscriptionRef.get(state);
         if (current.replay !== null) yield* emit({ _tag: 'ReplayMoved', replay: null });
         // Also clears a failure whose buffered lines were still playing.
         if (current.generation !== 'idle') {
@@ -567,7 +559,7 @@ export const make = (config: SessionConfig) =>
             : current.cursor + 1;
         if (keep < current.actions.length) yield* emit({ _tag: 'ActionsTrimmed', from: keep });
         yield* append(action);
-        const end = (yield* Ref.get(state)).actions.length;
+        const end = (yield* SubscriptionRef.get(state)).actions.length;
         yield* emit({ _tag: 'CursorMoved', cursor: end });
       });
 
@@ -579,7 +571,7 @@ export const make = (config: SessionConfig) =>
       Effect.gen(function* () {
         yield* stop({ type: 'tool_faulted', id: makeActionId(), handles, tool, error });
         // Executions may run on, but nothing they kept can be submitted any more.
-        if ((yield* Ref.get(state)).pendingProgress.length > 0) {
+        if ((yield* SubscriptionRef.get(state)).pendingProgress.length > 0) {
           yield* emit({ _tag: 'ProgressDiscarded' });
         }
         yield* Effect.logWarning('tool faulted').pipe(
@@ -590,7 +582,7 @@ export const make = (config: SessionConfig) =>
     /** A tool's failure outside any execution: the first halts; later ones and teardown record nothing. */
     const faultOutside = (tool: Tool, fault: ToolFault | undefined) =>
       Effect.gen(function* () {
-        if (closing || isHalted(yield* Ref.get(state))) {
+        if (closing || isHalted(yield* SubscriptionRef.get(state))) {
           return yield* Effect.logInfo('tool fault dropped').pipe(
             Effect.annotateLogs({ tool: tool.name }),
           );
@@ -609,7 +601,7 @@ export const make = (config: SessionConfig) =>
     const offerProgress = (executionId: ExecutionId) => (text: string) =>
       transact(
         Effect.gen(function* () {
-          const current = yield* Ref.get(state);
+          const current = yield* SubscriptionRef.get(state);
           const execution = current.executions.find(
             (candidate) => candidate.executionId === executionId,
           );
@@ -805,7 +797,7 @@ export const make = (config: SessionConfig) =>
       Effect.gen(function* () {
         if (compaction === undefined || !startedEpisode) return;
         if (inputTokens !== undefined && inputTokens <= compaction.aboveInputTokens) return;
-        const current = yield* Ref.get(state);
+        const current = yield* SubscriptionRef.get(state);
         if (isHalted(current)) return;
         const from = episodeStart(history);
         if (from === undefined) return;
@@ -885,7 +877,7 @@ export const make = (config: SessionConfig) =>
           continue;
         }
         const text = sampled.value ?? '';
-        const latest = (yield* Ref.get(state)).actions.findLast(
+        const latest = (yield* SubscriptionRef.get(state)).actions.findLast(
           (action) => action.type === 'tool_context' && action.tool === tool.name,
         );
         const recorded = latest?.type === 'tool_context' ? latest.text : '';
@@ -905,7 +897,7 @@ export const make = (config: SessionConfig) =>
     const beginIteration = (input?: UserMessage | 'start') =>
       Effect.gen(function* () {
         yield* emit({ _tag: 'GenerationChanged', generation: 'running' });
-        const queued = yield* Ref.get(state);
+        const queued = yield* SubscriptionRef.get(state);
         if (queued.pendingResults.length > 0 || queued.pendingProgress.length > 0) {
           // Execution start order; each with the handles its execution holds now, joins included.
           const progress: Array<ToolProgress> = [];
@@ -929,7 +921,7 @@ export const make = (config: SessionConfig) =>
         yield* recordContext;
         yield* appendSummary;
         yield* settle;
-        const history = effectiveActions(yield* Ref.get(state));
+        const history = effectiveActions(yield* SubscriptionRef.get(state));
         yield* FiberHandle.run(generation, iterate(history));
       });
 
@@ -937,7 +929,7 @@ export const make = (config: SessionConfig) =>
 
     /** Submits queued outcomes if the session is still ready once the batch window has passed. */
     const submitIfReady = Effect.gen(function* () {
-      if (ready(yield* Ref.get(state), yield* subscribed)) yield* beginIteration();
+      if (ready(yield* SubscriptionRef.get(state), yield* subscribed)) yield* beginIteration();
     });
 
     /**
@@ -948,7 +940,7 @@ export const make = (config: SessionConfig) =>
      */
     const scheduleContinuation: Effect.Effect<void> = Effect.suspend(() =>
       Effect.gen(function* () {
-        if (!ready(yield* Ref.get(state), yield* subscribed)) return;
+        if (!ready(yield* SubscriptionRef.get(state), yield* subscribed)) return;
         yield* FiberHandle.run(
           continuation,
           Effect.sleep(batchWindow).pipe(Effect.andThen(transact(submitIfReady))),
@@ -964,7 +956,7 @@ export const make = (config: SessionConfig) =>
      */
     const advanceReplay = (from: number) =>
       Effect.gen(function* () {
-        const current = yield* Ref.get(state);
+        const current = yield* SubscriptionRef.get(state);
         let position = from + 1;
         while (position < current.cursor && current.actions[position]?.type !== 'speak') {
           const action = current.actions[position];
@@ -1003,7 +995,7 @@ export const make = (config: SessionConfig) =>
 
     const apply = (command: Command): Effect.Effect<void, CommandRejected | ToolCommandRejected> =>
       Effect.gen(function* () {
-        const current = yield* Ref.get(state);
+        const current = yield* SubscriptionRef.get(state);
         const phase = derivePhase(current);
         switch (command._tag) {
           case 'SendMessage': {
@@ -1038,7 +1030,7 @@ export const make = (config: SessionConfig) =>
             // Stops listening to an old line first; the frontier's own phase decides the rest.
             const endedReplay = current.replay !== null;
             if (endedReplay) yield* emit({ _tag: 'ReplayMoved', replay: null });
-            const frontier = yield* Ref.get(state);
+            const frontier = yield* SubscriptionRef.get(state);
             const frontierPhase = derivePhase(frontier);
             if (!declined && frontierPhase !== 'speaking' && frontierPhase !== 'working') {
               if (endedReplay) return;
@@ -1111,7 +1103,7 @@ export const make = (config: SessionConfig) =>
           yield* Queue.offer(previous, { _tag: 'Superseded' });
           yield* Queue.end(previous);
         }
-        const current = yield* Ref.get(state);
+        const current = yield* SubscriptionRef.get(state);
         yield* Queue.offer(queue, { _tag: 'Snapshot', state: current });
         // A request made to the former connection never carries over. Paused, none replaces it
         // until `Play`; otherwise the presented line replays from its start under a new ID.
@@ -1127,11 +1119,15 @@ export const make = (config: SessionConfig) =>
     const service: Session['Service'] = {
       subscribe: () =>
         Stream.unwrap(Effect.map(Effect.acquireRelease(register, unregister), Stream.fromQueue)),
+      state: SubscriptionRef.get(state),
+      states: SubscriptionRef.changes(state),
       command: (command) => transact(apply(command)),
       speech: (actionId) =>
         Stream.unwrap(
           Effect.gen(function* () {
-            const action = (yield* Ref.get(state)).actions.find((entry) => entry.id === actionId);
+            const action = (yield* SubscriptionRef.get(state)).actions.find(
+              (entry) => entry.id === actionId,
+            );
             if (action?.type !== 'speak') return yield* new SpeechNotFound({ actionId });
             const speaker = speakers.get(action.speaker);
             // Core rejects speakers that are not configured, so this cannot happen.
@@ -1158,8 +1154,132 @@ export const make = (config: SessionConfig) =>
       );
     }
 
-    return { service, state: Ref.get(state) };
+    if (initial.kind === 'active') {
+      yield* transact(
+        startExecution(initial.tool, initial.input, initial.call.handle, initial.executionId),
+      );
+    }
+
+    return { service, state: service.state };
   });
+
+const firstHandle = 'call_1';
+
+type ResolvedStart =
+  | { readonly kind: 'none'; readonly usedHandles: 0 }
+  | {
+      readonly kind: 'ready';
+      readonly start: PendingStart;
+      readonly usedHandles: 0 | 1;
+    }
+  | {
+      readonly kind: 'active';
+      readonly message: UserMessage;
+      readonly call: ToolCall;
+      readonly label: string;
+      readonly tool: Tool;
+      readonly input: unknown;
+      readonly executionId: ExecutionId;
+      readonly usedHandles: 1;
+    };
+
+/**
+ * Resolves the session's initial start from explicit `config.start` (which takes precedence) or
+ * from at most one registered tool's `initialStart`. Throws on configuration defects.
+ */
+const resolveInitialStart = (
+  tools: SessionConfig['tools'],
+  preloaded: SessionConfig['start'],
+): ResolvedStart => {
+  if (preloaded !== undefined) {
+    if (
+      preloaded.message.trim() === '' ||
+      preloaded.context?.label.trim() === '' ||
+      preloaded.call?.label.trim() === ''
+    ) {
+      throw new Error('A preloaded start needs a message, and a label for its context and call');
+    }
+    const preloadedCall = preloaded.call === undefined ? null : answeredCall(tools, preloaded.call);
+    return {
+      kind: 'ready',
+      start: {
+        message: { type: 'user_message', id: makeActionId(), text: preloaded.message },
+        context:
+          preloaded.context === undefined
+            ? null
+            : { type: 'context', id: makeActionId(), ...preloaded.context },
+        call: preloadedCall,
+      },
+      usedHandles: preloadedCall === null ? 0 : 1,
+    };
+  }
+  const providers = tools.filter((tool) => tool.initialStart !== undefined);
+  if (providers.length === 0) return { kind: 'none', usedHandles: 0 };
+  if (providers.length > 1) {
+    const names = providers.map((tool) => `"${tool.name}"`).join(', ');
+    throw new Error(`At most one tool may declare an initialStart (got ${names})`);
+  }
+  const tool = providers[0]!;
+  const initial = tool.initialStart!;
+  if (initial.message.trim() === '' || initial.call.label.trim() === '') {
+    throw new Error(`Tool "${tool.name}" initialStart needs a message and a call label`);
+  }
+  const encodedInput = encodeToolInput(tool, initial.call.input);
+  if (initial.mode === 'ready') {
+    const preloadedCall = answeredCall(tools, {
+      label: initial.call.label,
+      tool: tool.name,
+      input: encodedInput,
+      result: initial.call.result,
+    });
+    return {
+      kind: 'ready',
+      start: {
+        message: { type: 'user_message', id: makeActionId(), text: initial.message },
+        context: null,
+        call: preloadedCall,
+      },
+      usedHandles: 1,
+    };
+  }
+  if (initial.call.executionId.trim() === '') {
+    throw new Error(`Tool "${tool.name}" active initialStart needs a non-empty executionId`);
+  }
+  const decoded = decodeToolCall(tools, { tool: tool.name, input: encodedInput });
+  if (Result.isFailure(decoded)) {
+    throw new Error(`A preloaded start's call is invalid: ${decoded.failure}`);
+  }
+  return {
+    kind: 'active',
+    message: { type: 'user_message', id: makeActionId(), text: initial.message },
+    call: {
+      type: 'tool_call',
+      id: makeActionId(),
+      handle: firstHandle,
+      tool: tool.name,
+      input: encodedInput,
+    },
+    label: initial.call.label,
+    tool: decoded.success.tool,
+    input: decoded.success.input,
+    executionId: initial.call.executionId,
+    usedHandles: 1,
+  };
+};
+
+/** Encodes a tool-supplied input into the JSON object stored on a `ToolCall`. */
+const encodeToolInput = (tool: Tool, input: unknown): Record<string, Schema.Json> => {
+  let encoded: Schema.Json;
+  try {
+    encoded = Schema.encodeUnknownSync(tool.input)(input);
+  } catch {
+    throw new Error(`A preloaded start's \`${tool.name}\` input does not encode`);
+  }
+  if (typeof encoded !== 'object' || encoded === null || Array.isArray(encoded)) {
+    throw new Error(`A preloaded start's \`${tool.name}\` input must encode to a JSON object`);
+  }
+  return encoded as Record<string, Schema.Json>;
+};
 
 /**
  * A preloaded start's call and its result, as the log will hold them, under handle `call_1`. A
@@ -1177,14 +1297,13 @@ const answeredCall = (
   if (Result.isFailure(encoded)) {
     throw new Error(`A preloaded start's \`${name}\` result does not encode`);
   }
-  const handle = 'call_1';
   return {
     label,
-    call: { type: 'tool_call', id: makeActionId(), handle, tool: name, input },
+    call: { type: 'tool_call', id: makeActionId(), handle: firstHandle, tool: name, input },
     result: {
       type: 'tool_result',
       id: makeActionId(),
-      handles: [handle],
+      handles: [firstHandle],
       tool: name,
       result: encoded.success,
     },

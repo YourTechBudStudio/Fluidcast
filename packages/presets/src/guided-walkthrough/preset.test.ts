@@ -10,7 +10,7 @@ import { forwardAgentDefinition } from '@yourtechbudstudio/fluidcast-tool-agent'
 import { askTool, type AskCommand } from '@yourtechbudstudio/fluidcast-tool-ask';
 import { showTool } from '@yourtechbudstudio/fluidcast-tool-show';
 
-import { guidedWalkthrough } from '../index.ts';
+import { guidedWalkthrough, guidedWalkthroughContinuePrompt } from '../index.ts';
 import { reminderTexts } from './reminders.ts';
 
 const fixture = (name: string) =>
@@ -253,5 +253,9 @@ describe('guidedWalkthrough reminders', () => {
 
   it('has no reminder for another tool', () => {
     assert.equal(reminders({ _tag: 'ToolResult', tool: 'show', result: {} }), undefined);
+  });
+
+  it('exports the Guided Walkthrough continue prompt', () => {
+    assert.equal(guidedWalkthroughContinuePrompt, 'Walk me through your last answer.');
   });
 });

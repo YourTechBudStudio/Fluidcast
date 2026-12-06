@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { Cause, Effect, Exit, Fiber, Layer, Queue, Ref, Schema, Scope, Stream } from 'effect';
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Queue,
+  Ref,
+  Schema,
+  Scope,
+  Stream,
+} from 'effect';
 import { LanguageModel, type Prompt, type Response } from 'effect/ai';
 import { TestClock } from 'effect/testing';
 
@@ -34,6 +46,7 @@ import {
   ExecutionId,
   PlaybackId,
   reduce,
+  sessionActivity,
   SpeechNotFound,
   ToolCommandRejected,
   type Command,
@@ -3530,5 +3543,488 @@ describe('controls', () => {
     };
     assert.equal(derivePhase(replaying), 'speaking');
     assert.equal(frontierPhase(replaying), 'generationFailed');
+  });
+});
+
+describe('tool initialStart', () => {
+  const inputSchema = Schema.Struct({ task: Schema.String });
+  const resultSchema = Schema.Struct({ reply: Schema.String });
+
+  const makeTool = (
+    name: string,
+    options: {
+      readonly initialStart?: Tool<
+        { readonly task: string },
+        { readonly reply: string }
+      >['initialStart'];
+      readonly assign?: Tool<{ readonly task: string }, { readonly reply: string }>['assign'];
+      readonly run?: Tool<{ readonly task: string }, { readonly reply: string }>['run'];
+    } = {},
+  ): Tool<{ readonly task: string }, { readonly reply: string }> => ({
+    name,
+    input: inputSchema,
+    guidelines: [`Use \`${name}\`.`],
+    result: resultSchema,
+    renderResult: (result) => result.reply,
+    policy: { blocking: false, response: 'all', replay: false },
+    ...(options.initialStart === undefined ? {} : { initialStart: options.initialStart }),
+    ...(options.assign === undefined ? {} : { assign: options.assign }),
+    run: options.run ?? (() => Effect.succeed({ reply: 'ok' })),
+  });
+
+  it('opens in ready mode from a tool initialStart and submits its answered call without running', () =>
+    run(
+      Effect.gen(function* () {
+        let ran = false;
+        const tool = makeTool('worker', {
+          initialStart: {
+            mode: 'ready',
+            message: 'Walk me through your last answer.',
+            call: {
+              label: 'Last answer',
+              input: { task: 'initial' },
+              result: { reply: 'Here is the answer.' },
+            },
+          },
+          run: () =>
+            Effect.sync(() => {
+              ran = true;
+              return { reply: 'should not run' };
+            }),
+        });
+        const ctx = yield* setupWith([tool]);
+        const initial = yield* ctx.state;
+        assert.equal(derivePhase(initial), 'ready');
+        assert.equal(initial.start?.message.text, 'Walk me through your last answer.');
+        assert.equal(initial.start?.call?.label, 'Last answer');
+        assert.equal(initial.start?.call?.call.handle, 'call_1');
+
+        const subscription = yield* subscribe(ctx.session);
+        const model = yield* ctx.turn;
+        yield* ctx.command({ _tag: 'Start' });
+        assert.equal(ran, false);
+        assert.match(lastUser(yield* model.prompt) ?? '', /Here is the answer\./);
+        yield* model.say(`[${line('host', 'Got it.')}]`);
+        yield* model.end;
+        yield* ctx.waitFor((current) => current.generation === 'idle');
+        assert.equal((yield* ctx.state).started?.handle, 'call_1');
+        yield* assertAgreement(subscription, ctx.state);
+      }),
+    ));
+
+  it('lets explicit SessionConfig.start override tool initialStart', () =>
+    run(
+      Effect.gen(function* () {
+        const toolA = makeTool('worker_a', {
+          initialStart: {
+            mode: 'ready',
+            message: 'From tool A',
+            call: { label: 'A', input: { task: 'a' }, result: { reply: 'a' } },
+          },
+        });
+        const toolB = makeTool('worker_b', {
+          initialStart: {
+            mode: 'active',
+            message: 'From tool B',
+            call: { label: 'B', input: { task: 'b' }, executionId: ExecutionId.make('exec-b') },
+          },
+        });
+        const ctx = yield* setupWith([toolA, toolB], undefined, undefined, {
+          message: 'Explicit start',
+        });
+        const initial = yield* ctx.state;
+        assert.equal(derivePhase(initial), 'ready');
+        assert.equal(initial.start?.message.text, 'Explicit start');
+        assert.equal(initial.start?.call, null);
+        assert.equal(initial.executions.length, 0);
+      }),
+    ));
+
+  it('throws a configuration defect when two tools declare initialStart or fields are invalid', () =>
+    run(
+      Effect.gen(function* () {
+        const toolA = makeTool('worker_a', {
+          initialStart: {
+            mode: 'ready',
+            message: 'A',
+            call: { label: 'A', input: { task: 'a' }, result: { reply: 'a' } },
+          },
+        });
+        const toolB = makeTool('worker_b', {
+          initialStart: {
+            mode: 'ready',
+            message: 'B',
+            call: { label: 'B', input: { task: 'b' }, result: { reply: 'b' } },
+          },
+        });
+        const exitTwo = yield* Effect.exit(setupWith([toolA, toolB]));
+        assert.equal(Exit.isFailure(exitTwo), true);
+
+        const blankMsg = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: '   ',
+            call: { label: 'Live', input: { task: 'x' }, executionId: ExecutionId.make('exec-1') },
+          },
+        });
+        assert.equal(Exit.isFailure(yield* Effect.exit(setupWith([blankMsg]))), true);
+
+        const blankExec = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: 'Continue',
+            call: { label: 'Live', input: { task: 'x' }, executionId: ExecutionId.make('  ') },
+          },
+        });
+        assert.equal(Exit.isFailure(yield* Effect.exit(setupWith([blankExec]))), true);
+
+        const badInput = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: 'Continue',
+            call: {
+              label: 'Live',
+              input: { wrong: 123 } as unknown as { readonly task: string },
+              executionId: ExecutionId.make('exec-1'),
+            },
+          },
+        });
+        assert.equal(Exit.isFailure(yield* Effect.exit(setupWith([badInput]))), true);
+      }),
+    ));
+
+  it('starts active mode directly in working, skips assign, and holds completion until subscribed', () =>
+    run(
+      Effect.gen(function* () {
+        const execId = ExecutionId.make('active-1');
+        const gate = yield* Deferred.make<{ readonly reply: string }>();
+        let assignCalled = false;
+        let receivedInput: { readonly task: string } | undefined;
+        let receivedExecId: ExecutionId | undefined;
+
+        const tool = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: 'Walk me through your last answer.',
+            call: { label: 'In progress', input: { task: 'attach' }, executionId: execId },
+          },
+          assign: () =>
+            Effect.sync(() => {
+              assignCalled = true;
+              return execId;
+            }),
+          run: (input, context) =>
+            Effect.gen(function* () {
+              receivedInput = input;
+              receivedExecId = context.executionId;
+              return yield* Deferred.await(gate);
+            }),
+        });
+
+        const ctx = yield* setupWith([tool]);
+        const initial = yield* ctx.state;
+        assert.equal(derivePhase(initial), 'working');
+        assert.equal(initial.start, null);
+        assert.equal(initial.cursor, 2);
+        assert.deepEqual(actionTypes(initial), ['user_message', 'tool_call']);
+        assert.equal(initial.started?.handle, 'call_1');
+        assert.equal(initial.started?.label, 'In progress');
+        assert.equal(initial.executions.length, 1);
+        assert.equal(initial.executions[0]?.executionId, execId);
+        assert.equal(assignCalled, false);
+
+        // Complete before any UI subscribes: result queues in pendingResults.
+        yield* Deferred.succeed(gate, { reply: 'Finished early.' });
+        const queued = yield* ctx.waitFor(
+          (current) => current.executions.length === 0 && current.pendingResults.length === 1,
+        );
+        assert.deepEqual(receivedInput, { task: 'attach' });
+        assert.equal(receivedExecId, execId);
+        assert.equal(derivePhase(queued), 'working');
+        assert.equal(yield* ctx.calls, 0);
+
+        // Subscribing triggers continuation with the queued result.
+        const model = yield* ctx.turn;
+        const subscription = yield* subscribe(ctx.session);
+        assert.match(lastUser(yield* model.prompt) ?? '', /Finished early\./);
+        yield* model.say(`[${line('host', 'Done.')}]`);
+        yield* model.end;
+        yield* ctx.waitFor((current) => current.generation === 'idle');
+        yield* assertAgreement(subscription, ctx.state);
+      }),
+    ));
+
+  it('supports progress, Interrupt + ToolJoined, and completion after subscribe in active mode', () =>
+    run(
+      Effect.gen(function* () {
+        const execId = ExecutionId.make('active-live');
+        const gate = yield* Deferred.make<{ readonly reply: string }>();
+        const progressReady = yield* Deferred.make<(text: string) => Effect.Effect<boolean>>();
+        let assignCalls = 0;
+
+        const tool = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: 'Walk me through your last answer.',
+            call: { label: 'In progress', input: { task: 'live' }, executionId: execId },
+          },
+          assign: () =>
+            Effect.sync(() => {
+              assignCalls++;
+              return execId;
+            }),
+          run: (_input, context) =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(progressReady, context.progress);
+              return yield* Deferred.await(gate);
+            }),
+        });
+
+        const ctx = yield* setupWith([tool]);
+        const subscription = yield* subscribe(ctx.session);
+        const offerProgress = yield* Deferred.await(progressReady);
+
+        // Progress update triggers a throwaway progress reply while active.
+        const progressTurn = yield* ctx.turn;
+        assert.equal(yield* offerProgress('Checking tests.'), true);
+        assert.match(lastUser(yield* progressTurn.prompt) ?? '', /Checking tests\./);
+        yield* progressTurn.say(`[${line('host', 'Checking tests now.')}]`);
+        yield* progressTurn.end;
+        yield* ctx.waitFor((current) => current.generation === 'idle');
+
+        // Interrupt while active, then send a message whose call joins call_1's executionId.
+        yield* ctx.command({ _tag: 'Interrupt' });
+        assert.equal(derivePhase(yield* ctx.state), 'idle');
+
+        const steerTurn = yield* ctx.turn;
+        yield* ctx.command({ _tag: 'SendMessage', text: 'Focus on retries' });
+        yield* steerTurn.say(`[${JSON.stringify({ type: 'worker', task: 'focus' })}]`);
+        yield* steerTurn.end;
+        yield* ctx.waitFor(
+          (current) => current.generation === 'idle' && current.executions[0]?.handles.length === 2,
+        );
+        assert.equal(assignCalls, 1);
+        assert.deepEqual((yield* ctx.state).executions[0]?.handles, ['call_1', 'call_2']);
+
+        // Completing the execution completes both handles together.
+        const finalTurn = yield* ctx.turn;
+        yield* Deferred.succeed(gate, { reply: 'Focused on retries.' });
+        assert.match(lastUser(yield* finalTurn.prompt) ?? '', /Focused on retries\./);
+        yield* finalTurn.say(`[${line('host', 'All set.')}]`);
+        yield* finalTurn.end;
+        yield* ctx.waitFor((current) => current.generation === 'idle');
+        yield* assertAgreement(subscription, ctx.state);
+      }),
+    ));
+
+  it('handles ToolError and ToolFault from an active initialStart execution', () =>
+    run(
+      Effect.gen(function* () {
+        const errorTool = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: 'Continue',
+            call: { label: 'Live', input: { task: 'err' }, executionId: ExecutionId.make('err-1') },
+          },
+          run: () => Effect.fail(new ToolError({ message: 'worker errored' })),
+        });
+        const errCtx = yield* setupWith([errorTool]);
+        const errState = yield* errCtx.waitFor(
+          (current) => current.executions.length === 0 && current.pendingResults.length === 1,
+        );
+        assert.equal(errState.pendingResults[0]?.type, 'tool_errored');
+
+        const faultTool = makeTool('worker', {
+          initialStart: {
+            mode: 'active',
+            message: 'Continue',
+            call: {
+              label: 'Live',
+              input: { task: 'fault' },
+              executionId: ExecutionId.make('fault-1'),
+            },
+          },
+          run: () => Effect.fail(new ToolFault({ reason: 'crashed' })),
+        });
+        const faultCtx = yield* setupWith([faultTool]);
+        const faultState = yield* faultCtx.waitFor((current) => derivePhase(current) === 'halted');
+        assert.equal(derivePhase(faultState), 'halted');
+      }),
+    ));
+});
+
+describe('Session state probing and sessionActivity', () => {
+  it('polls state and streams states to multiple subscribers without disrupting subscribe()', () =>
+    run(
+      Effect.gen(function* () {
+        const ctx = yield* setup;
+        const seenA = yield* Ref.make<ReadonlyArray<SessionState>>([]);
+        const seenB = yield* Ref.make<ReadonlyArray<SessionState>>([]);
+        yield* Effect.forkChild(
+          Stream.runForEach(ctx.session.states, (s) => Ref.update(seenA, (all) => [...all, s])),
+        );
+        yield* Effect.forkChild(
+          Stream.runForEach(ctx.session.states, (s) => Ref.update(seenB, (all) => [...all, s])),
+        );
+        yield* eventually(Ref.get(seenA), (all) => all.length >= 1);
+        yield* eventually(Ref.get(seenB), (all) => all.length >= 1);
+
+        const subscription = yield* subscribe(ctx.session);
+        const model = yield* ctx.turn;
+        yield* ctx.command({ _tag: 'SendMessage', text: 'Hello' });
+        yield* model.say(`[${line('host', 'Hi there.')}]`);
+        yield* model.end;
+        yield* ctx.waitFor((current) => current.generation === 'idle' && current.playback !== null);
+
+        const polled = yield* ctx.session.state;
+        assert.equal(derivePhase(polled), 'speaking');
+        assert.deepEqual(sessionActivity(polled), {
+          playing: true,
+          generating: false,
+          waitingOnUser: false,
+          runningTool: false,
+          paused: false,
+          halted: false,
+        });
+
+        // Both read-only state subscribers saw the speaking state, and subscribe() was not superseded.
+        yield* eventually(Ref.get(seenA), (all) => all.at(-1)?.playback !== null);
+        yield* eventually(Ref.get(seenB), (all) => all.at(-1)?.playback !== null);
+        const subMessages = yield* subscription.messages;
+        assert.equal(
+          subMessages.some((m) => m._tag === 'Superseded'),
+          false,
+        );
+        yield* assertAgreement(subscription, ctx.session.state);
+      }),
+    ));
+
+  it('derives sessionActivity truthfully across every phase, including paused mid-speech', () => {
+    const speak: Action = { type: 'speak', id: makeActionId(), speaker: 'host', text: 'Hi.' };
+    const playback = { playbackId: PlaybackId.make('p1'), actionId: speak.id };
+    const nonBlockingExec = {
+      executionId: ExecutionId.make('e1'),
+      handles: ['call_1'] as [string, ...Array<string>],
+      tool: 'worker',
+      blocking: false,
+      startedAt: 0,
+    };
+    const blockingExec = {
+      executionId: ExecutionId.make('e2'),
+      handles: ['call_2'] as [string, ...Array<string>],
+      tool: 'ask',
+      blocking: true,
+      startedAt: 0,
+    };
+    const faulted: Action = {
+      type: 'tool_faulted',
+      id: makeActionId(),
+      handles: [],
+      tool: 'worker',
+      error: { tag: 'UnexpectedError', message: 'boom' },
+    };
+
+    // Idle
+    assert.deepEqual(sessionActivity(emptyState), {
+      playing: false,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: false,
+      halted: false,
+    });
+
+    // Ready
+    const readyState: SessionState = {
+      ...emptyState,
+      start: {
+        message: { type: 'user_message', id: makeActionId(), text: 'Hi' },
+        context: null,
+        call: null,
+      },
+    };
+    assert.equal(derivePhase(readyState), 'ready');
+    assert.deepEqual(sessionActivity(readyState), {
+      playing: false,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: false,
+      halted: false,
+    });
+
+    // Speaking (playing)
+    const speakingState: SessionState = { ...emptyState, actions: [speak], cursor: 0, playback };
+    assert.equal(derivePhase(speakingState), 'speaking');
+    assert.deepEqual(sessionActivity(speakingState), {
+      playing: true,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: false,
+      halted: false,
+    });
+
+    // Speaking (paused on same connection: playback is still non-null, paused is true)
+    const pausedSameConn: SessionState = { ...speakingState, paused: true };
+    assert.equal(derivePhase(pausedSameConn), 'speaking');
+    assert.deepEqual(sessionActivity(pausedSameConn), {
+      playing: false,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: true,
+      halted: false,
+    });
+
+    // Generating
+    assert.deepEqual(sessionActivity({ ...emptyState, generation: 'running' }), {
+      playing: false,
+      generating: true,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: false,
+      halted: false,
+    });
+
+    // Generation failed
+    assert.deepEqual(sessionActivity({ ...emptyState, generation: 'failed' }), {
+      playing: false,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: false,
+      halted: false,
+    });
+
+    // Waiting on blocking tool
+    assert.deepEqual(sessionActivity({ ...emptyState, executions: [blockingExec] }), {
+      playing: false,
+      generating: false,
+      waitingOnUser: true,
+      runningTool: true,
+      paused: false,
+      halted: false,
+    });
+
+    // Working on non-blocking tool
+    assert.deepEqual(sessionActivity({ ...emptyState, executions: [nonBlockingExec] }), {
+      playing: false,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: true,
+      paused: false,
+      halted: false,
+    });
+
+    // Halted
+    assert.deepEqual(sessionActivity({ ...emptyState, actions: [faulted], cursor: 1 }), {
+      playing: false,
+      generating: false,
+      waitingOnUser: false,
+      runningTool: false,
+      paused: false,
+      halted: true,
+    });
   });
 });
