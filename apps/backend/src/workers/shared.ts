@@ -66,3 +66,21 @@ export const boundedListing = <A, E>(
         new SkillsUnavailable({ reason: Cause.isTimeoutError(error) ? 'TimedOut' : 'Failed' }),
     ),
   );
+
+const recommendedMarker = /[([]\s*recommended\s*[)\]]/i;
+const recommendedLeading = /^\s*[([]\s*recommended\s*[)\]]\s*[-–—:]?\s*/i;
+const recommendedTrailing = /\s*[-–—:]?\s*[([]\s*recommended\s*[)\]]\s*$/i;
+const recommendedInner = /\s*[([]\s*recommended\s*[)\]]\s*/gi;
+
+/** A question option's label without its `(Recommended)` marker, and whether it carried one. */
+export const recommendedOptionLabel = (
+  label: string,
+): { readonly label: string; readonly recommended: boolean } => {
+  if (!recommendedMarker.test(label)) return { label, recommended: false };
+  const stripped = label
+    .replace(recommendedLeading, '')
+    .replace(recommendedTrailing, '')
+    .replace(recommendedInner, ' ')
+    .trim();
+  return { label: stripped === '' ? label : stripped, recommended: true };
+};

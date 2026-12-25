@@ -83,6 +83,46 @@ describe('makeRpc', () => {
         assert.deepEqual(yield* Effect.flip(rpc.request('ok', {})), new RpcClosed());
       }),
     ));
+
+  it('delegates claimed server requests to onServerRequest with one-shot respond and declines unclaimed ones', () =>
+    run(
+      Effect.gen(function* () {
+        const server = yield* fakeServer(() => undefined);
+        let responder: ((reply: { readonly result: unknown }) => Effect.Effect<void>) | undefined;
+        yield* makeRpc(yield* server.open, {
+          onServerRequest: (req) =>
+            Effect.sync(() => {
+              if (req.method === 'item/commandExecution/requestApproval') {
+                responder = req.respond;
+                return true;
+              }
+              return false;
+            }),
+        });
+        yield* server.push({
+          id: 'srv-claimed',
+          method: 'item/commandExecution/requestApproval',
+          params: { command: 'echo hi' },
+        });
+        yield* server.push({
+          id: 'srv-unclaimed',
+          method: 'mcpServer/elicitation/request',
+          params: {},
+        });
+        yield* flush;
+        assert.deepEqual(server.written, [
+          { id: 'srv-unclaimed', result: { action: 'decline', content: null, ['_meta']: null } },
+        ]);
+        assert.ok(responder !== undefined);
+        yield* responder({ result: { decision: 'accept' } });
+        // Second call is a no-op (one-shot).
+        yield* responder({ result: { decision: 'decline' } });
+        assert.deepEqual(server.written, [
+          { id: 'srv-unclaimed', result: { action: 'decline', content: null, ['_meta']: null } },
+          { id: 'srv-claimed', result: { decision: 'accept' } },
+        ]);
+      }),
+    ));
 });
 
 describe('isNotSteerable', () => {

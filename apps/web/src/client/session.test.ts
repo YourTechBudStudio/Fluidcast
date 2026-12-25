@@ -1,28 +1,10 @@
-import { Effect, Exit, Layer, Stream } from 'effect';
-import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
+import { Effect, Exit, Stream } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import { TransportError } from '@yourtechbudstudio/fluidcast-client';
 
+import { fakeClient } from './fakeClient';
 import { resetSession, startSession, watchSessionStatus } from './session';
-
-/** An `HttpClient` that answers every request with `respond`'s canned response, recording what it was asked. */
-const fakeClient = (respond: () => Response) => {
-  const requests: Array<{
-    readonly method: string;
-    readonly url: string;
-    readonly body?: unknown;
-  }> = [];
-  const client = HttpClient.make((request, url) => {
-    const body =
-      request.body._tag === 'Uint8Array'
-        ? { body: JSON.parse(new TextDecoder().decode(request.body.body)) as unknown }
-        : {};
-    requests.push({ method: request.method, url: url.pathname, ...body });
-    return Effect.succeed(HttpClientResponse.fromWeb(request, respond()));
-  }).pipe(HttpClient.mapRequest(HttpClientRequest.prependUrl('http://backend.test')));
-  return { requests, layer: Layer.succeed(HttpClient.HttpClient, client) };
-};
 
 const sse = (...frames: readonly unknown[]) =>
   new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(''), {

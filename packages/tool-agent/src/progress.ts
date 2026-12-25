@@ -79,6 +79,8 @@ export const progressLoop = (options: {
   /** The period's first transcript index. */
   readonly start: number;
   readonly offer: (text: string) => Effect.Effect<boolean>;
+  /** When `true`, skips the tick without advancing `acceptedUpTo` (for example while blocked on a user prompt). */
+  readonly paused?: Effect.Effect<boolean>;
 }): Effect.Effect<void> =>
   Effect.gen(function* () {
     const acceptedUpTo = yield* Ref.make(options.start);
@@ -88,6 +90,7 @@ export const progressLoop = (options: {
         Effect.as(undefined),
       );
     const tick = Effect.gen(function* () {
+      if (options.paused !== undefined && (yield* options.paused)) return;
       const entries = yield* options.transcript;
       if (!entries.slice(yield* Ref.get(acceptedUpTo)).some(isActivity)) return;
       const lines = entries
@@ -118,6 +121,7 @@ export const progressLoop = (options: {
         );
       const text = reply === undefined ? undefined : oneSentence(reply);
       if (text === undefined) return;
+      if (options.paused !== undefined && (yield* options.paused)) return;
       if (yield* options.offer(text)) yield* Ref.set(acceptedUpTo, entries.length);
     });
     yield* Effect.schedule(tick, options.schedule);

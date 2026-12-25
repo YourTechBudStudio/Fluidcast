@@ -22,6 +22,7 @@ import {
   TapToResume,
   usePlaybackAnalyser,
   usePlaybackControls,
+  usePlaybackGate,
   usePresent,
 } from '../playback';
 import { AskForm, ShowPanel, ShowSheet } from '../tools';
@@ -38,16 +39,22 @@ import {
 import { analyserSource, createAnalysis, Visual } from '../visuals';
 import {
   activityTone,
+  dismissHint,
+  dismissResponseFor,
+  promptingAtom,
   pulseKey,
   TONE_CLASS,
+  useWorkerPrompt,
   workerActivity,
   workerAtom,
   WorkerGlow,
+  WorkerPromptShelf,
   workerSkillsAtom,
   WorkersLayer,
   WorkerStrip,
   workerTranscriptAtom,
 } from '../workers';
+import { withPrompt } from './attention';
 import { Dock } from './Dock';
 import { focusTargetOnSwitch, type Layer, nextLayer } from './layers';
 import { layoutFor, SHOW_PANEL_MIN_PX, SHOW_PANEL_SHARE } from './layout';
@@ -83,7 +90,33 @@ export function Player() {
   const { compact, show } = layoutFor(usePlayerInstance().width);
   // This instance's analysis handle. Its analyser feeds it; the visual reads it per frame.
   const analysis = useMemo(() => createAnalysis(), []);
-  const { moment, composer, ask, interruptible, transport, latestShow } = presentation;
+  const { moment, ask, interruptible, transport, latestShow } = presentation;
+  const [prompt, promptCommands] = useWorkerPrompt();
+  const { visual: visualState, composer } = withPrompt(presentation, {
+    waiting: activity?.kind === 'prompt',
+    answerable: prompt !== null,
+  });
+  // A prompt that arrives skips what is being said, and anything said after it, until the worker has none left or the
+  // listener asks for something: a message, an answer or a transport control ends it early (see `usePlaybackGate`).
+  // The next prompt in the queue changes nothing, so it never cuts off what the listener asked for meanwhile.
+  const { quieten, unquiet } = usePlaybackGate();
+  const prompting = useAtomValue(promptingAtom);
+  useLayoutEffect(() => {
+    if (!prompting) return;
+    quieten();
+    return unquiet;
+  }, [prompting, quieten, unquiet]);
+  // What sending a message does to the open prompt. An answer already on its way stands.
+  const dismissal =
+    prompt === null || prompt.pending ? null : dismissResponseFor(prompt.interaction);
+  const send = async (text: string) => {
+    if (prompt === null) return commands.sendMessage(text);
+    const accepted = await commands.redirect(text);
+    // Only once the message is in: a failed send must not turn the prompt down.
+    if (accepted && dismissal !== null)
+      promptCommands.dismiss(prompt.interaction.requestId, dismissal);
+    return accepted;
+  };
   const transcriptOpen = layer === 'transcript';
   const workersOpen = layer === 'workers';
   const stageOpen = layer === 'stage';
@@ -165,8 +198,8 @@ export function Player() {
   });
 
   const inputs = useMemo(
-    () => ({ state: presentation.visual, analysis, reducedMotion, held: presentation.held }),
-    [presentation.visual, presentation.held, analysis, reducedMotion],
+    () => ({ state: visualState, analysis, reducedMotion, held: presentation.held }),
+    [visualState, presentation.held, analysis, reducedMotion],
   );
 
   const showStrip = activity !== null && !statusLineMustShow(presentation.status);
@@ -235,7 +268,8 @@ export function Player() {
             className={`${layerClass(stageOpen)} flex flex-col items-center justify-center px-6 pb-2 outline-none compact:px-4`}
           >
             <div
-              className={`relative w-full shrink-0 transition-[height] duration-(--duration-room) ease-expo motion-reduce:transition-none ${panelOpen && show === 'panel' ? 'h-[clamp(160px,32cqh,360px)]' : 'h-[clamp(250px,46cqh,460px)] compact:h-[clamp(170px,30cqh,300px)]'}`}
+              // A prompt's shelf takes height from the stage: the visual gives way, so the subtitle stays in view.
+              className={`relative w-full ${prompt === null ? 'shrink-0' : 'min-h-0'} transition-[height] duration-(--duration-room) ease-expo motion-reduce:transition-none ${panelOpen && show === 'panel' ? 'h-[clamp(160px,32cqh,360px)]' : 'h-[clamp(250px,46cqh,460px)] compact:h-[clamp(170px,30cqh,300px)]'}`}
             >
               <Visual id={visual} inputs={inputs} active={present && !sheetCovers && stageOpen} />
               <TapToResume
@@ -353,6 +387,14 @@ export function Player() {
             shape={ask ? 'ask' : 'composer'}
             contentKey={ask ? `ask-${askHandle(ask)}` : 'composer'}
             claimRoot={claimForAsk}
+            waiting={prompt !== null}
+            shelf={
+              <WorkerPromptShelf
+                prompt={prompt}
+                beside={ask !== null}
+                onRespond={promptCommands.respond}
+              />
+            }
             edge={
               <WorkerGlow
                 worker={worker}
@@ -379,7 +421,8 @@ export function Player() {
                   onInterrupt={() => void commands.interrupt()}
                   extra={
                     ask.mode === 'open'
-                      ? composer === 'retryClip' && retryClipButton
+                      ? // The unredirected mode: a question takes no message, so a prompt never changes it.
+                        presentation.composer === 'retryClip' && retryClipButton
                       : interruptible && interruptButton
                   }
                 />
@@ -401,12 +444,13 @@ export function Player() {
                   <div className="min-w-0 flex-1">
                     <Composer
                       mode={composer}
-                      onSend={commands.sendMessage}
+                      onSend={send}
                       onInterrupt={commands.interrupt}
                       onRetry={commands.retryGeneration}
                       onRetryClip={playback.retryClip}
                       skills={skills}
                       menuSlot={menuSlot}
+                      sendHint={prompt && dismissal && dismissHint(prompt.interaction)}
                     />
                   </div>
                 </div>

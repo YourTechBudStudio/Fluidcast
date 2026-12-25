@@ -77,6 +77,8 @@ describe('the worker status feed', () => {
     status,
     sessionId: 'session-1',
     backgroundTasks: 0,
+    activeInteraction: null,
+    waitingInteractions: 0,
   });
 
   it('replaces the summary on every message, across reconnections', () => {

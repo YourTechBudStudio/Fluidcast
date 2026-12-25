@@ -18,8 +18,11 @@ import {
   ForwardInput,
   forwardAgentTool,
   forwardToolName,
+  InteractionError,
   SkillsUnavailable,
   type ForwardAgentToolOptions,
+  type WorkerApprovalInteraction,
+  type WorkerInteractionResponse,
 } from './index.ts';
 
 /** A scripted interface model: each call takes the next reply the test queues, and records its prompt. */
@@ -393,7 +396,7 @@ describe('forwardAgentTool in a Harness session', () => {
         const [message] = yield* eventually(ctx.fake.sent, (all) => all.length === 1);
         assert.deepEqual(message!.modifiers, [{ name: 'designing-ui' }]);
         assert.ok(
-          message!.prompt.startsWith('three mockups\n\nRules:\n- You are'),
+          message!.prompt.startsWith('three mockups\n\nRules:\n- The user hears'),
           message!.prompt,
         );
       }),
@@ -501,6 +504,60 @@ describe('WorkerHandle.skills', () => {
           new SkillsUnavailable({ reason: 'Failed' }),
         );
         assert.equal(yield* Ref.get(calls), 1);
+      }),
+    ));
+});
+
+describe('WorkerHandle.respondToPrompt', () => {
+  const approval: WorkerApprovalInteraction = {
+    kind: 'approval',
+    requestId: 'req-1',
+    toolName: 'Bash',
+    title: 'Run tests',
+    command: 'pnpm test',
+    cwd: null,
+    detail: null,
+    options: [
+      { id: 'allow', label: 'Allow once', kind: 'allow_once', shortcutDigit: 1 },
+      { id: 'deny', label: 'Deny', kind: 'deny', shortcutDigit: 2 },
+    ],
+    requestedAt: 1,
+  };
+
+  it('forwards valid prompt responses through the handle and fails with Unsupported when absent', () =>
+    run(
+      Effect.gen(function* () {
+        const unsupportedFake = yield* fakeWorker({
+          snapshot: { busy: true, activeInteraction: approval },
+        });
+        const unsupported = yield* forwardAgentTool({ worker: unsupportedFake.worker }).pipe(
+          Effect.provideService(LanguageModel.LanguageModel, yield* fakeModel),
+        );
+        assert.deepEqual(
+          yield* Effect.flip(
+            unsupported.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'allow' }),
+          ),
+          new InteractionError({ reason: 'Unsupported' }),
+        );
+
+        const received = yield* Ref.make<
+          ReadonlyArray<{
+            readonly requestId: string;
+            readonly response: WorkerInteractionResponse;
+          }>
+        >([]);
+        const interactiveFake = yield* fakeWorker({
+          snapshot: { busy: true, activeInteraction: approval },
+          respondToPrompt: (requestId, response) =>
+            Ref.update(received, (all) => [...all, { requestId, response }]),
+        });
+        const interactive = yield* forwardAgentTool({ worker: interactiveFake.worker }).pipe(
+          Effect.provideService(LanguageModel.LanguageModel, yield* fakeModel),
+        );
+        yield* interactive.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'allow' });
+        assert.deepEqual(yield* Ref.get(received), [
+          { requestId: 'req-1', response: { kind: 'approval', optionId: 'allow' } },
+        ]);
       }),
     ));
 });

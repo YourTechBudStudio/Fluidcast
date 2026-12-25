@@ -34,12 +34,15 @@ import { conversationSince, makeHandoff, type Handoff, type HandoffPrompt } from
 import { progressLoop } from './progress.ts';
 import {
   forwardErrorMessage,
+  InteractionError,
   type ForwardInput,
   type ForwardResult,
   type Skill,
   type SkillsUnavailable,
   type TranscriptEntry,
   type TranscriptMessage,
+  type WorkerInteraction,
+  type WorkerInteractionResponse,
   type WorkerStatus,
   type WorkerSummary,
 } from './schema.ts';
@@ -94,6 +97,12 @@ interface WorkerState {
   readonly activity: 'running' | 'settled';
   /** The live background-task count, as the worker last reported it; `0` after a fault. */
   readonly backgroundTasks: number;
+  /** The interaction currently awaiting listener response, or `null` if none. */
+  readonly activeInteraction: WorkerInteraction | null;
+  /** Session-queued interactions emitted while `activeInteraction` is occupied, in FIFO order. */
+  readonly interactionQueue: ReadonlyArray<WorkerInteraction>;
+  /** Host-reported interactions queued behind `activeInteraction` on the worker side. */
+  readonly hostWaitingInteractions: number;
   /** The last busy period ended in an error, or it faulted. */
   readonly failed: boolean;
   readonly fault: ToolFault | undefined;
@@ -132,6 +141,8 @@ const summaryOf = (worker: WorkerState): WorkerSummary => ({
   status: statusOf(worker),
   sessionId: worker.sessionId,
   backgroundTasks: worker.backgroundTasks,
+  activeInteraction: worker.activeInteraction,
+  waitingInteractions: worker.interactionQueue.length + worker.hostWaitingInteractions,
 });
 
 /** The per-iteration context: the worker's state, or nothing while it is idle. */
@@ -173,6 +184,11 @@ export interface WorkerSession {
   readonly sessionId: Effect.Effect<string | null>;
   /** The worker's skills, listed on the first read and kept for the session. */
   readonly skills: Effect.Effect<ReadonlyArray<Skill>, SkillsUnavailable>;
+  /** Answers or dismisses the worker's currently active interaction prompt. */
+  readonly respondToPrompt: (
+    requestId: string,
+    response: WorkerInteractionResponse,
+  ) => Effect.Effect<void, InteractionError | ToolFault>;
 }
 
 const initialFromSnapshot = (
@@ -214,6 +230,9 @@ const initialFromSnapshot = (
         sentIds: new Set(),
         activity: 'running',
         backgroundTasks: snapshot.backgroundTasks,
+        activeInteraction: snapshot.activeInteraction ?? null,
+        interactionQueue: [],
+        hostWaitingInteractions: snapshot.waitingInteractions ?? 0,
         failed: false,
         fault: undefined,
         period,
@@ -252,6 +271,9 @@ const initialFromSnapshot = (
       sentIds: new Set(),
       activity: 'settled',
       backgroundTasks: snapshot.backgroundTasks,
+      activeInteraction: snapshot.activeInteraction ?? null,
+      interactionQueue: [],
+      hostWaitingInteractions: snapshot.waitingInteractions ?? 0,
       failed: false,
       fault: undefined,
       period: undefined,
@@ -298,6 +320,9 @@ export const makeWorkerSession = (
               ...current,
               activity: 'settled',
               backgroundTasks: 0,
+              activeInteraction: null,
+              interactionQueue: [],
+              hostWaitingInteractions: 0,
               failed: true,
               fault,
               period: undefined,
@@ -510,6 +535,7 @@ export const makeWorkerSession = (
                 transcript: transcriptNow,
                 start: opening.transcriptStart,
                 offer: context.progress,
+                paused: isBlocked,
               }),
             );
             return yield* Deferred.await(opening.outcome);
@@ -521,13 +547,19 @@ export const makeWorkerSession = (
       Effect.map((current) => current.transcript),
     );
 
+    const isBlocked = SubscriptionRef.get(state).pipe(
+      Effect.map((current) => current.activeInteraction !== null),
+    );
+
     const status: Stream.Stream<WorkerSummary> = SubscriptionRef.changes(state).pipe(
       Stream.map(summaryOf),
       Stream.changesWith(
         (a, b) =>
           a.status === b.status &&
           a.sessionId === b.sessionId &&
-          a.backgroundTasks === b.backgroundTasks,
+          a.backgroundTasks === b.backgroundTasks &&
+          a.activeInteraction === b.activeInteraction &&
+          a.waitingInteractions === b.waitingInteractions,
       ),
     );
 
@@ -562,6 +594,38 @@ export const makeWorkerSession = (
     // fiber is gone and the value can no longer change.
     const sessionId = SubscriptionRef.get(state).pipe(Effect.map((current) => current.sessionId));
 
+    const respondToPrompt = (
+      requestId: string,
+      response: WorkerInteractionResponse,
+    ): Effect.Effect<void, InteractionError | ToolFault> =>
+      Effect.gen(function* () {
+        const respond = worker.respondToPrompt;
+        if (respond === undefined) {
+          return yield* Effect.fail(new InteractionError({ reason: 'Unsupported' }));
+        }
+        const current = yield* SubscriptionRef.get(state);
+        const active = current.activeInteraction;
+        if (active === null || active.requestId !== requestId) {
+          return yield* Effect.fail(new InteractionError({ reason: 'StaleRequest' }));
+        }
+        if (response.kind !== active.kind) {
+          return yield* Effect.fail(new InteractionError({ reason: 'InvalidResponse' }));
+        }
+        if (
+          active.kind === 'approval' &&
+          response.kind === 'approval' &&
+          !active.options.some((option) => option.id === response.optionId)
+        ) {
+          return yield* Effect.fail(new InteractionError({ reason: 'InvalidResponse' }));
+        }
+        yield* Effect.suspend(() => respond(requestId, response)).pipe(
+          Effect.catchDefect(() => Effect.fail(new ToolFault({ reason: 'WorkerDefect' }))),
+          Effect.tapError((error) =>
+            error._tag === 'ToolFault' ? onFault(state, error) : Effect.void,
+          ),
+        );
+      });
+
     return {
       initialStart,
       assign,
@@ -575,6 +639,7 @@ export const makeWorkerSession = (
       fault,
       sessionId,
       skills,
+      respondToPrompt,
     };
   });
 
@@ -591,6 +656,44 @@ const applyEvent = (
     // A fact for the Worker view only: neither activity nor the transcript.
     case 'BackgroundTasks':
       return [Effect.void, { ...current, backgroundTasks: event.count }];
+    case 'InteractionRequested': {
+      const { interaction } = event;
+      if (
+        current.activeInteraction?.requestId === interaction.requestId ||
+        current.interactionQueue.some((queued) => queued.requestId === interaction.requestId)
+      ) {
+        return [Effect.void, current];
+      }
+      if (current.activeInteraction === null) {
+        return [Effect.void, { ...current, activeInteraction: interaction }];
+      }
+      return [
+        Effect.void,
+        { ...current, interactionQueue: [...current.interactionQueue, interaction] },
+      ];
+    }
+    case 'InteractionResolved': {
+      if (current.activeInteraction?.requestId === event.requestId) {
+        const [next, ...rest] = current.interactionQueue;
+        return [
+          Effect.void,
+          {
+            ...current,
+            activeInteraction: next ?? null,
+            interactionQueue: rest,
+          },
+        ];
+      }
+      const filtered = current.interactionQueue.filter(
+        (queued) => queued.requestId !== event.requestId,
+      );
+      if (filtered.length === current.interactionQueue.length) {
+        return [Effect.void, current];
+      }
+      return [Effect.void, { ...current, interactionQueue: filtered }];
+    }
+    case 'InteractionQueueChanged':
+      return [Effect.void, { ...current, hostWaitingInteractions: event.waiting }];
     case 'Entry': {
       const { entry } = event;
       if (entry._tag === 'prompt') {

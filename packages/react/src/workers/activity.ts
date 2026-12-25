@@ -1,5 +1,6 @@
 import type {
   TranscriptEntry,
+  WorkerInteraction,
   WorkerSummary,
 } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
@@ -14,15 +15,18 @@ export type ActivityEntry = Extract<
 
 /**
  * What the worker strip shows:
+ * - `prompt`: the worker waits for the listener to answer this prompt;
  * - `entry`: the main agent's latest event, keyed by its transcript position (stable: entries are only appended);
  * - `background`: the main agent's turn ended, and this many of its background tasks still run.
  */
 export type WorkerActivity =
+  | { readonly kind: 'prompt'; readonly interaction: WorkerInteraction }
   | { readonly kind: 'entry'; readonly entry: ActivityEntry; readonly key: string }
   | { readonly kind: 'background'; readonly count: number };
 
 /**
- * The strip's activity, or `null` when there is none to show: unless both feeds are live and the worker is working
+ * The strip's activity. A prompt comes first, and needs only a live status feed: whatever the transcript last showed,
+ * the worker is waiting. Otherwise, `null` when there is none to show: unless both feeds are live and the worker is working
  * (a reconnecting feed holds stale data), and before the turn's first event, which is never invented. Only top-level
  * entries count; subagent steps only pulse (see `pulseKey`).
  */
@@ -32,6 +36,8 @@ export const workerActivity = (
 ): WorkerActivity | null => {
   const summary = worker.data;
   const entries = transcript.data;
+  if (worker.connection === 'live' && summary?.activeInteraction)
+    return { kind: 'prompt', interaction: summary.activeInteraction };
   if (worker.connection !== 'live' || transcript.connection !== 'live') return null;
   if (summary?.status !== 'working' || entries === undefined) return null;
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -75,6 +81,16 @@ const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim().slice
 
 /** The strip's line for an activity. Tool names show as they come. */
 export const activityLine = (activity: WorkerActivity): ActivityLine => {
+  if (activity.kind === 'prompt') {
+    const { interaction } = activity;
+    return interaction.kind === 'approval'
+      ? {
+          label: 'Needs approval',
+          detail: oneLine(interaction.command ?? interaction.title),
+          thinking: false,
+        }
+      : { label: 'Waiting for answer', detail: oneLine(interaction.title), thinking: false };
+  }
   if (activity.kind === 'background') {
     const tasks = activity.count === 1 ? 'background task' : 'background tasks';
     return { label: `${activity.count} ${tasks} running`, detail: '', thinking: false };

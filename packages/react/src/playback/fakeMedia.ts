@@ -89,13 +89,16 @@ export const fakeGate = (
   Effect.gen(function* () {
     const flags = { authorized: initial.authorized ?? true, present: initial.present ?? true };
     const delivered = yield* SubscriptionRef.make(flags.present);
+    const quiet = yield* SubscriptionRef.make(false);
     const gate: PlaybackGate = {
       open: Effect.sync(() => flags.authorized && flags.present),
       present: SubscriptionRef.changes(delivered),
+      quiet: SubscriptionRef.changes(quiet),
     };
     return {
       gate,
       flags,
+      setQuiet: (value: boolean) => SubscriptionRef.set(quiet, value),
       /** Delivers the current presence flag to the player, as the registry's stream would. */
       deliver: Effect.suspend(() => SubscriptionRef.set(delivered, flags.present)),
     };

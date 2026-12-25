@@ -72,12 +72,12 @@ describe('threadRequest', () => {
         cwd: '/work',
         model: 'invented-model',
         approvalPolicy: 'on-request',
-        approvalsReviewer: 'auto_review',
+        approvalsReviewer: 'user',
       },
     ]);
     assert.deepEqual(threadRequest({}, newWorker), [
       'thread/start',
-      { cwd: '/work', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
+      { cwd: '/work', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
     ]);
     assert.deepEqual(
       threadRequest({ model: 'invented-model' }, { cwd: '/recorded', resume: 'thread-old' }),
@@ -87,7 +87,7 @@ describe('threadRequest', () => {
           threadId: 'thread-old',
           cwd: '/recorded',
           approvalPolicy: 'on-request',
-          approvalsReviewer: 'auto_review',
+          approvalsReviewer: 'user',
         },
       ],
     );
@@ -103,7 +103,7 @@ describe('threadRequest thread options', () => {
       {
         cwd: '/work',
         approvalPolicy: 'on-request',
-        approvalsReviewer: 'auto_review',
+        approvalsReviewer: 'user',
         config: { hooks: { enabled: true } },
         sessionStartSource: 'startup',
       },
@@ -114,7 +114,7 @@ describe('threadRequest thread options', () => {
         threadId: 'thread-old',
         cwd: '/recorded',
         approvalPolicy: 'on-request',
-        approvalsReviewer: 'auto_review',
+        approvalsReviewer: 'user',
         config: { hooks: { enabled: true } },
       },
     ]);
@@ -135,7 +135,7 @@ describe('connectWith', () => {
         const server = yield* accepting();
         const inbox = yield* Queue.unbounded<InternalMessage>();
         const worker = yield* consume(
-          connectWith(server.open, { effort: 'low' })(newWorker, Stream.fromQueue(inbox)),
+          connectWith(server.open, { effort: 'low' })(newWorker, Stream.fromQueue(inbox)).events,
         );
         yield* flush;
         yield* Queue.offer(inbox, message('m1'));
@@ -179,7 +179,7 @@ describe('connectWith', () => {
       Effect.gen(function* () {
         const server = yield* accepting();
         const worker = yield* consume(
-          connectWith(server.open, {})({ cwd: '/recorded', resume: main }, Stream.never),
+          connectWith(server.open, {})({ cwd: '/recorded', resume: main }, Stream.never).events,
         );
         yield* flush;
         yield* server.notify(turnCompleted());
@@ -209,7 +209,7 @@ describe('connectWith', () => {
         });
         const inbox = yield* Queue.unbounded<InternalMessage>();
         const worker = yield* consume(
-          connectWith(server.open, {})(newWorker, Stream.fromQueue(inbox)),
+          connectWith(server.open, {})(newWorker, Stream.fromQueue(inbox)).events,
         );
         yield* flush;
         yield* Queue.offer(inbox, message('m1'));
@@ -249,7 +249,7 @@ describe('connectWith', () => {
         );
         const inbox = yield* Queue.unbounded<InternalMessage>();
         const worker = yield* consume(
-          connectWith(refused.open, {})(newWorker, Stream.fromQueue(inbox)),
+          connectWith(refused.open, {})(newWorker, Stream.fromQueue(inbox)).events,
         );
         yield* Queue.offer(inbox, message('m1'));
         assert.deepEqual(
@@ -270,7 +270,7 @@ describe('connectWith', () => {
         );
         const again = yield* Queue.unbounded<InternalMessage>();
         const second = yield* consume(
-          connectWith(twice.open, {})(newWorker, Stream.fromQueue(again)),
+          connectWith(twice.open, {})(newWorker, Stream.fromQueue(again)).events,
         );
         yield* Queue.offer(again, message('m1'));
         yield* flush;
@@ -287,7 +287,7 @@ describe('connectWith', () => {
     run(
       Effect.gen(function* () {
         const server = yield* accepting();
-        const worker = yield* consume(connectWith(server.open, {})(newWorker, Stream.never));
+        const worker = yield* consume(connectWith(server.open, {})(newWorker, Stream.never).events);
         yield* flush;
         yield* server.notify(itemCompleted(agentMessage('Last words.')));
         yield* server.end;
@@ -313,7 +313,7 @@ describe('connectWith', () => {
         );
         const inbox = yield* Queue.unbounded<InternalMessage>();
         const worker = yield* consume(
-          connectWith(server.open, {})(newWorker, Stream.fromQueue(inbox)),
+          connectWith(server.open, {})(newWorker, Stream.fromQueue(inbox)).events,
         );
         yield* flush;
         yield* Queue.offer(inbox, message('m1'));
@@ -334,7 +334,7 @@ describe('connectWith', () => {
     run(
       Effect.gen(function* () {
         const cannotSpawn = yield* consume(
-          connectWith(Effect.fail(new SpawnFailed()), {})(newWorker, Stream.never),
+          connectWith(Effect.fail(new SpawnFailed()), {})(newWorker, Stream.never).events,
         );
         assert.deepEqual(
           yield* Fiber.await(cannotSpawn.fiber),
@@ -347,7 +347,7 @@ describe('connectWith', () => {
             : undefined,
         );
         const worker = yield* consume(
-          connectWith(server.open, {})({ cwd: '/work', resume: 'missing' }, Stream.never),
+          connectWith(server.open, {})({ cwd: '/work', resume: 'missing' }, Stream.never).events,
         );
         assert.deepEqual(
           yield* Fiber.await(worker.fiber),
@@ -361,7 +361,7 @@ describe('connectWith', () => {
     run(
       Effect.gen(function* () {
         const server = yield* accepting();
-        const worker = yield* consume(connectWith(server.open, {})(newWorker, Stream.never));
+        const worker = yield* consume(connectWith(server.open, {})(newWorker, Stream.never).events);
         yield* flush;
         const exit = yield* Fiber.interrupt(worker.fiber).pipe(
           Effect.andThen(Fiber.await(worker.fiber)),
@@ -369,6 +369,185 @@ describe('connectWith', () => {
         assert.ok(Exit.hasInterrupts(exit));
         assert.deepEqual(yield* worker.tags, ['SessionStarted']);
         assert.equal(server.state.released, 1);
+      }),
+    ));
+
+  it('handles server-initiated approval and user-input requests, serverRequest/resolved, and teardown cleanup', () =>
+    run(
+      Effect.gen(function* () {
+        const server = yield* accepting();
+        const conn = connectWith(server.open, {})(newWorker, Stream.never);
+        const worker = yield* consume(conn.events);
+        yield* flush;
+
+        // 1. Command execution approval with networkApprovalContext -> acceptForSession
+        yield* server.push({
+          id: 'srv-1',
+          method: 'item/commandExecution/requestApproval',
+          params: {
+            command: 'curl https://example.com',
+            cwd: '/work',
+            reason: 'Fetch docs',
+            networkApprovalContext: { host: 'example.com', protocol: 'https' },
+          },
+        });
+        yield* flush;
+        const req1 = (yield* worker.events).find((e) => e._tag === 'InteractionRequested');
+        assert.equal(req1?._tag, 'InteractionRequested');
+        assert.equal(req1.interaction.kind, 'approval');
+        assert.equal(req1.interaction.requestId, 'srv-1');
+        assert.equal(req1.interaction.command, 'curl https://example.com');
+        assert.ok(req1.interaction.detail?.includes('Fetch docs'));
+        assert.ok(req1.interaction.detail?.includes('https://example.com'));
+        assert.deepEqual(
+          req1.interaction.options.map((o) => o.id),
+          ['accept', 'acceptForSession', 'decline'],
+        );
+
+        yield* conn.respondToPrompt!('srv-1', { kind: 'approval', optionId: 'acceptForSession' });
+        yield* flush;
+        assert.deepEqual(server.written.at(-1), {
+          id: 'srv-1',
+          result: { decision: 'acceptForSession' },
+        });
+
+        // 1b. writeStdin command approval gets its own title
+        yield* server.push({
+          id: 'srv-stdin',
+          method: 'item/commandExecution/requestApproval',
+          params: { kind: 'writeStdin', command: 'y\n' },
+        });
+        yield* flush;
+        const reqStdin = (yield* worker.events)
+          .filter((e) => e._tag === 'InteractionRequested')
+          .at(-1);
+        assert.equal(reqStdin?._tag, 'InteractionRequested');
+        assert.equal(reqStdin.interaction.kind, 'approval');
+        assert.equal(reqStdin.interaction.title, 'Codex wants to send input to a running command');
+        yield* conn.respondToPrompt!('srv-stdin', { kind: 'approval', optionId: 'accept' });
+        yield* flush;
+
+        // 1c. File change approval includes paths/diffs from item/started and grantRoot
+        yield* server.notify({
+          method: 'item/started',
+          params: {
+            threadId: main,
+            item: {
+              type: 'fileChange',
+              id: 'fc-1',
+              changes: [
+                {
+                  path: '/work/src/a.ts',
+                  kind: { type: 'update' },
+                  diff: '@@ -1 +1 @@\n-old\n+new',
+                },
+              ],
+            },
+          },
+        });
+        yield* server.push({
+          id: 'srv-fc',
+          method: 'item/fileChange/requestApproval',
+          params: { itemId: 'fc-1', grantRoot: '/work/src' },
+        });
+        yield* flush;
+        const reqFc = (yield* worker.events)
+          .filter((e) => e._tag === 'InteractionRequested')
+          .at(-1);
+        assert.equal(reqFc?._tag, 'InteractionRequested');
+        assert.equal(reqFc.interaction.kind, 'approval');
+        assert.ok(reqFc.interaction.detail?.includes('/work/src'));
+        assert.ok(reqFc.interaction.detail?.includes('[update] /work/src/a.ts'));
+        assert.ok(reqFc.interaction.detail?.includes('+new'));
+        yield* conn.respondToPrompt!('srv-fc', { kind: 'approval', optionId: 'accept' });
+        yield* flush;
+
+        // 2. Permissions approval -> accept strips null fields and sends scope='turn'
+        yield* server.push({
+          id: 'srv-perm',
+          method: 'item/permissions/requestApproval',
+          params: {
+            reason: 'Need network',
+            permissions: { network: { enabled: true }, unused: null },
+          },
+        });
+        yield* flush;
+        yield* conn.respondToPrompt!('srv-perm', { kind: 'approval', optionId: 'accept' });
+        yield* flush;
+        assert.deepEqual(server.written.at(-1), {
+          id: 'srv-perm',
+          result: { permissions: { network: { enabled: true } }, scope: 'turn' },
+        });
+
+        // 3. Blocking user-input question -> answered
+        yield* server.push({
+          id: 42,
+          method: 'item/tool/requestUserInput',
+          params: {
+            itemId: 'item-q',
+            questions: [
+              {
+                id: 'db',
+                header: 'DB',
+                question: 'Pick a database',
+                isOther: true,
+                options: [
+                  { label: 'Postgres (Recommended)', description: 'Primary' },
+                  { label: 'SQLite', description: 'Local' },
+                ],
+              },
+            ],
+          },
+        });
+        yield* flush;
+        const reqQ = (yield* worker.events).filter((e) => e._tag === 'InteractionRequested').at(-1);
+        assert.equal(reqQ?._tag, 'InteractionRequested');
+        assert.equal(reqQ.interaction.kind, 'question');
+        assert.equal(reqQ.interaction.requestId, '42');
+        assert.equal(reqQ.interaction.questions[0]?.options[0]?.label, 'Postgres');
+        assert.equal(reqQ.interaction.questions[0]?.options[0]?.recommended, true);
+
+        yield* conn.respondToPrompt!('42', {
+          kind: 'question',
+          cancelled: false,
+          answers: { db: ['Postgres (Recommended)'] },
+        });
+        yield* flush;
+        assert.deepEqual(server.written.at(-1), {
+          id: 42,
+          result: { answers: { db: { answers: ['Postgres (Recommended)'] } } },
+        });
+
+        // 4. serverRequest/resolved notification emits InteractionResolved and clears pending
+        yield* server.push({
+          id: 'srv-abort',
+          method: 'item/fileChange/requestApproval',
+          params: { reason: 'Edit file' },
+        });
+        yield* flush;
+        yield* server.notify({
+          method: 'serverRequest/resolved',
+          params: { requestId: 'srv-abort' },
+        });
+        yield* flush;
+        assert.ok(
+          (yield* worker.events).some(
+            (e) => e._tag === 'InteractionResolved' && e.requestId === 'srv-abort',
+          ),
+        );
+
+        // 5. Scope teardown declines any still-open blocking request
+        yield* server.push({
+          id: 'srv-open',
+          method: 'item/commandExecution/requestApproval',
+          params: { command: 'rm -rf tmp' },
+        });
+        yield* flush;
+        yield* Fiber.interrupt(worker.fiber);
+        assert.deepEqual(server.written.at(-1), {
+          id: 'srv-open',
+          result: { decision: 'decline' },
+        });
       }),
     ));
 });

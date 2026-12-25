@@ -185,6 +185,8 @@ const onFrame = (state: TurnState, frame: Frame): Step => {
       ];
     case 'RateLimits':
       return [{ ...state, resetsAt: frame.fullResetsAt }, []];
+    case 'ServerRequestResolved':
+      return [state, []];
   }
 };
 

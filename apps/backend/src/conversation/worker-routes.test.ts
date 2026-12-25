@@ -9,15 +9,18 @@ import {
   sessionPaths,
   SkillsJson,
   skillsStatus,
+  workerInteractionStatus,
   workerStatus,
 } from '@fluidcast/app-contract';
 import type { WorkerHandle } from '@yourtechbudstudio/fluidcast-tool-agent';
 import {
+  InteractionError,
   SkillsUnavailable,
   type Skill,
   TranscriptMessageJson,
   WorkerSummaryJson,
   type TranscriptMessage,
+  type WorkerInteractionResponse,
   type WorkerSummary,
 } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
@@ -41,6 +44,8 @@ const idle: WorkerSummary = {
   status: 'idle',
   sessionId: 'session-1',
   backgroundTasks: 0,
+  activeInteraction: null,
+  waitingInteractions: 0,
 };
 const working: WorkerSummary = { ...idle, status: 'working' };
 
@@ -150,6 +155,69 @@ describe('GET /api/session/:sessionId/worker/skills', () => {
     await withApp(app(), async (send) => {
       await startOver(send);
       const response = await send(sessionPaths('other').workerSkills);
+      assert.equal(response.status, noSessionStatus);
+      assert.deepEqual(await response.json(), { _tag: 'NoSession' });
+    });
+  });
+});
+
+describe('POST /api/session/:sessionId/worker/interactions/:requestId', () => {
+  it('answers 204 when the worker accepts the interaction response', async () => {
+    const received: Array<readonly [string, WorkerInteractionResponse]> = [];
+    const responding = app({
+      respondToPrompt: (requestId, response) =>
+        Effect.sync(() => {
+          received.push([requestId, response]);
+        }),
+    });
+    await withApp(responding, async (send) => {
+      const sessionId = await startOver(send);
+      const body: WorkerInteractionResponse = { kind: 'approval', optionId: 'allow_once' };
+      const response = await send(sessionPaths(sessionId).workerInteraction('req-1'), {
+        method: 'POST',
+        json: body,
+      });
+      assert.equal(response.status, workerInteractionStatus.resolved);
+      assert.deepEqual(received, [['req-1', body]]);
+    });
+  });
+
+  it('answers 400 InvalidRequest when the JSON body is not a valid interaction response', async () => {
+    await withApp(app(), async (send) => {
+      const sessionId = await startOver(send);
+      const response = await send(sessionPaths(sessionId).workerInteraction('req-1'), {
+        method: 'POST',
+        json: { kind: 'approval' },
+      });
+      assert.equal(response.status, workerInteractionStatus.invalid);
+      assert.deepEqual(await response.json(), { _tag: 'InvalidRequest' });
+    });
+  });
+
+  it('answers 409 InteractionError when the worker rejects the response', async () => {
+    const stale = app({
+      respondToPrompt: () => Effect.fail(new InteractionError({ reason: 'StaleRequest' })),
+    });
+    await withApp(stale, async (send) => {
+      const sessionId = await startOver(send);
+      const response = await send(sessionPaths(sessionId).workerInteraction('req-old'), {
+        method: 'POST',
+        json: { kind: 'question', cancelled: true, answers: {} },
+      });
+      assert.equal(response.status, workerInteractionStatus.rejected);
+      const body = (await response.json()) as Record<string, unknown>;
+      assert.equal(body['_tag'], 'InteractionError');
+      assert.equal(body['reason'], 'StaleRequest');
+    });
+  });
+
+  it('answers 404 NoSession for a session that is not the live one', async () => {
+    await withApp(app(), async (send) => {
+      await startOver(send);
+      const response = await send(sessionPaths('other').workerInteraction('req-1'), {
+        method: 'POST',
+        json: { kind: 'approval', optionId: 'deny' },
+      });
       assert.equal(response.status, noSessionStatus);
       assert.deepEqual(await response.json(), { _tag: 'NoSession' });
     });

@@ -10,7 +10,7 @@ import {
 
 import type { AskCommand, AskInput } from '@yourtechbudstudio/fluidcast-tool-ask/schema';
 
-import { Button, Kbd, Swap, typingTarget, useRootKeydown } from '../../ui';
+import { Button, inKeyScope, Kbd, Swap, typingTarget, useRootKeydown } from '../../ui';
 import { AskAnswer } from './AskCard';
 import {
   ASK_KIND_LABEL,
@@ -88,7 +88,7 @@ export function AskForm({
   // true. A checkpoint's Continue also takes Enter, unless a focused control would take that Enter itself.
   useRootKeydown(
     (event) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || inKeyScope(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
       const own = box.current;
       const emptyBox = own !== null && event.target === own && own.value === '';

@@ -1,6 +1,10 @@
 export { pulseKey, workerActivity } from './activity';
+export { promptingAtom, useWorkerPrompt, type WorkerPrompt } from './prompt';
+export { dismissHint } from './prompt-copy';
+export { dismissResponseFor } from './prompt-model';
 export { workerAtom, workerSkillsAtom, workerTranscriptAtom } from './state';
 export { activityTone, TONE_CLASS } from './tone';
 export { WorkerGlow } from './WorkerGlow';
+export { WorkerPromptShelf } from './WorkerPromptShelf';
 export { WorkersLayer } from './WorkersLayer';
 export { WorkerStrip } from './WorkerStrip';

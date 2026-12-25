@@ -13,6 +13,11 @@ export type Speaker = SpeakerLabel;
 /** What the UI can ask of the conversation. Each resolves `true` once the Harness accepted the command. */
 export interface ConversationCommands {
   readonly sendMessage: (text: string) => Promise<boolean>;
+  /**
+   * Sends a message whatever is going on: it interrupts first when the Harness would not take a message now. The
+   * worker keeps running, as with any interrupt.
+   */
+  readonly redirect: (text: string) => Promise<boolean>;
   readonly interrupt: () => Promise<boolean>;
   readonly retryGeneration: () => Promise<boolean>;
   /** Answers the open Ask execution. */

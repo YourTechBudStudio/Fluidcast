@@ -32,8 +32,12 @@ import { forwardAgentTool, type ForwardAgentToolOptions } from './forward-tool.t
 import type { Handoff } from './handoff.ts';
 import {
   forwardErrorMessage,
+  InteractionError,
   type TranscriptMessage,
+  type WorkerApprovalInteraction,
   type WorkerEntry,
+  type WorkerInteractionResponse,
+  type WorkerQuestionInteraction,
   type WorkerSummary,
 } from './index.ts';
 import { turnTexts } from './worker.ts';
@@ -166,6 +170,8 @@ describe('worker session', () => {
           status: 'idle',
           sessionId: null,
           backgroundTasks: 0,
+          activeInteraction: null,
+          waitingInteractions: 0,
         });
 
         const sent = yield* ctx.send('call_1');
@@ -584,13 +590,29 @@ describe('worker session', () => {
         yield* ctx.fake.emit({ _tag: 'SessionStarted', sessionId: 'agent-session' });
         const seen = yield* eventually(Ref.get(summaries), (all) => all.length === 3);
         assert.deepEqual(seen, [
-          { _tag: 'WorkerSummary', status: 'idle', sessionId: null, backgroundTasks: 0 },
-          { _tag: 'WorkerSummary', status: 'working', sessionId: null, backgroundTasks: 0 },
+          {
+            _tag: 'WorkerSummary',
+            status: 'idle',
+            sessionId: null,
+            backgroundTasks: 0,
+            activeInteraction: null,
+            waitingInteractions: 0,
+          },
+          {
+            _tag: 'WorkerSummary',
+            status: 'working',
+            sessionId: null,
+            backgroundTasks: 0,
+            activeInteraction: null,
+            waitingInteractions: 0,
+          },
           {
             _tag: 'WorkerSummary',
             status: 'working',
             sessionId: 'agent-session',
             backgroundTasks: 0,
+            activeInteraction: null,
+            waitingInteractions: 0,
           },
         ]);
         assert.deepEqual((yield* ctx.snapshot).entries, before, 'no transcript entry');
@@ -603,6 +625,8 @@ describe('worker session', () => {
           status: 'idle',
           sessionId: 'agent-session',
           backgroundTasks: 0,
+          activeInteraction: null,
+          waitingInteractions: 0,
         });
       }),
     ));
@@ -1009,6 +1033,327 @@ describe('worker handle fault and session ID', () => {
         assert.equal(yield* ctx.context, "The agent's last turn stopped with an error.");
         assert.ok(yield* stillRunning(faulted));
         yield* Fiber.interrupt(faulted);
+      }),
+    ));
+});
+
+describe('worker interactions', () => {
+  const approval = (requestId: string): WorkerApprovalInteraction => ({
+    kind: 'approval',
+    requestId,
+    toolName: 'Bash',
+    title: `Run ${requestId}`,
+    command: 'pnpm test',
+    cwd: '/repo',
+    detail: null,
+    options: [
+      { id: 'allow', label: 'Allow once', kind: 'allow_once', shortcutDigit: 1 },
+      { id: 'deny', label: 'Deny', kind: 'deny', shortcutDigit: 2 },
+    ],
+    requestedAt: 1,
+  });
+
+  const question = (requestId: string): WorkerQuestionInteraction => ({
+    kind: 'question',
+    requestId,
+    title: `Ask ${requestId}`,
+    questions: [
+      {
+        id: 'q1',
+        tabLabel: 'Choice',
+        question: 'Pick one?',
+        multiSelect: false,
+        allowCustomAnswer: true,
+        isSecret: false,
+        options: [{ id: 'a', label: 'A', description: null, recommended: true }],
+      },
+    ],
+    requestedAt: 2,
+  });
+
+  it('initializes activeInteraction and waitingInteractions from the snapshot', () =>
+    run(
+      Effect.gen(function* () {
+        const active = approval('req-snap');
+        const ctx = yield* setup({
+          fake: {
+            snapshot: {
+              busy: true,
+              sessionId: 's1',
+              activeInteraction: active,
+              waitingInteractions: 2,
+            },
+          },
+        });
+        const [summary] = yield* Stream.runHead(ctx.worker.status).pipe(Effect.map(Option.toArray));
+        assert.deepEqual(summary, {
+          _tag: 'WorkerSummary',
+          status: 'working',
+          sessionId: 's1',
+          backgroundTasks: 0,
+          activeInteraction: active,
+          waitingInteractions: 2,
+        });
+      }),
+    ));
+
+  it('queues live InteractionRequested in FIFO order, deduplicates, promotes on resolve, and tracks host queue changes', () =>
+    run(
+      Effect.gen(function* () {
+        const ctx = yield* setup();
+        const summaries = yield* Ref.make<ReadonlyArray<WorkerSummary>>([]);
+        yield* Effect.forkChild(
+          Stream.runForEach(ctx.worker.status, (summary) =>
+            Ref.update(summaries, (all) => [...all, summary]),
+          ),
+        );
+        yield* eventually(Ref.get(summaries), (all) => all.length === 1);
+
+        const first = approval('req-1');
+        const second = question('req-2');
+        const third = approval('req-3');
+
+        yield* ctx.fake.emit(
+          { _tag: 'InteractionRequested', interaction: first },
+          // Duplicate of active is ignored.
+          { _tag: 'InteractionRequested', interaction: first },
+          { _tag: 'InteractionRequested', interaction: second },
+          // Duplicate of queued is ignored.
+          { _tag: 'InteractionRequested', interaction: second },
+          { _tag: 'InteractionRequested', interaction: third },
+          { _tag: 'InteractionQueueChanged', waiting: 1 },
+        );
+        yield* eventually(
+          Ref.get(summaries),
+          (all) =>
+            all.at(-1)?.activeInteraction?.requestId === 'req-1' &&
+            all.at(-1)?.waitingInteractions === 3,
+        );
+
+        // Resolving a queued item removes it from the queue without disturbing active.
+        yield* ctx.fake.emit({ _tag: 'InteractionResolved', requestId: 'req-2' });
+        yield* eventually(Ref.get(summaries), (all) => all.at(-1)?.waitingInteractions === 2);
+        assert.equal((yield* Ref.get(summaries)).at(-1)?.activeInteraction?.requestId, 'req-1');
+
+        // Resolving active promotes the next queued item (req-3); host waiting stays untouched.
+        yield* ctx.fake.emit({ _tag: 'InteractionResolved', requestId: 'req-1' });
+        yield* eventually(
+          Ref.get(summaries),
+          (all) => all.at(-1)?.activeInteraction?.requestId === 'req-3',
+        );
+        assert.equal((yield* Ref.get(summaries)).at(-1)?.waitingInteractions, 1);
+
+        // Resolving req-3 clears active; InteractionQueueChanged updates host waiting to 0.
+        yield* ctx.fake.emit(
+          { _tag: 'InteractionResolved', requestId: 'req-3' },
+          { _tag: 'InteractionQueueChanged', waiting: 0 },
+        );
+        const final = yield* eventually(
+          Ref.get(summaries),
+          (all) => all.at(-1)?.activeInteraction === null && all.at(-1)?.waitingInteractions === 0,
+        );
+        assert.equal(final.at(-1)?.activeInteraction, null);
+        assert.equal(final.at(-1)?.waitingInteractions, 0);
+      }),
+    ));
+
+  it('tracks host-owned queue promotion across attach, resolve, request, and queue count updates', () =>
+    run(
+      Effect.gen(function* () {
+        const first = approval('req-1');
+        const second = question('req-2');
+        const ctx = yield* setup({
+          fake: {
+            snapshot: {
+              busy: true,
+              sessionId: 's1',
+              activeInteraction: first,
+              waitingInteractions: 1,
+            },
+          },
+        });
+        const summaries = yield* Ref.make<ReadonlyArray<WorkerSummary>>([]);
+        yield* Effect.forkChild(
+          Stream.runForEach(ctx.worker.status, (summary) =>
+            Ref.update(summaries, (all) => [...all, summary]),
+          ),
+        );
+        yield* eventually(Ref.get(summaries), (all) => all.length === 1);
+
+        yield* ctx.fake.emit(
+          { _tag: 'InteractionResolved', requestId: 'req-1' },
+          { _tag: 'InteractionRequested', interaction: second },
+          { _tag: 'InteractionQueueChanged', waiting: 0 },
+        );
+        const final = yield* eventually(
+          Ref.get(summaries),
+          (all) =>
+            all.at(-1)?.activeInteraction?.requestId === 'req-2' &&
+            all.at(-1)?.waitingInteractions === 0,
+        );
+        assert.deepEqual(final.at(-1)?.activeInteraction, second);
+        assert.equal(final.at(-1)?.waitingInteractions, 0);
+      }),
+    ));
+
+  it('clears active, queued, and host-waiting interactions on a worker fault', () =>
+    run(
+      Effect.gen(function* () {
+        const ctx = yield* setup({
+          fake: {
+            snapshot: {
+              busy: true,
+              activeInteraction: approval('req-1'),
+              waitingInteractions: 1,
+            },
+          },
+        });
+        yield* ctx.fake.emit({ _tag: 'InteractionRequested', interaction: question('req-2') });
+        yield* eventually(
+          Stream.runHead(ctx.worker.status).pipe(Effect.map(Option.getOrUndefined)),
+          (summary) => summary?.waitingInteractions === 2,
+        );
+
+        yield* ctx.fake.fail(new ToolFault({ reason: 'ClaudeExited' }));
+        const cleared = yield* eventually(
+          Stream.runHead(ctx.worker.status).pipe(Effect.map(Option.getOrUndefined)),
+          (summary) => summary?.status === 'failed',
+        );
+        assert.equal(cleared?.activeInteraction, null);
+        assert.equal(cleared?.waitingInteractions, 0);
+      }),
+    ));
+
+  it('pauses progress snapshots while an interaction is active and resumes once resolved', () =>
+    run(
+      Effect.gen(function* () {
+        const ctx = yield* setup({ progress: { schedule: Schedule.spaced('5 millis') } });
+        const sent = yield* ctx.send('call_1');
+        const [id] = yield* ctx.ids(1);
+
+        yield* ctx.fake.emit(
+          { _tag: 'InteractionRequested', interaction: approval('req-1') },
+          entry(text('Waiting for approval.')),
+        );
+        yield* Effect.sleep('25 millis');
+        assert.deepEqual(yield* ctx.progress, [], 'no progress while blocked on a prompt');
+
+        yield* ctx.fake.emit({ _tag: 'InteractionResolved', requestId: 'req-1' });
+        yield* eventually(ctx.progress, (all) => all.length === 1);
+        assert.deepEqual(yield* ctx.progress, ['Working through the plan.']);
+
+        yield* ctx.fake.emit(consumed(id!), entry(text('Done.')), entry(turnEnd()), settled);
+        yield* Fiber.join(sent.fiber);
+      }),
+    ));
+
+  it('validates respondToPrompt and routes ToolFault through onFault', () =>
+    run(
+      Effect.gen(function* () {
+        const received = yield* Ref.make<
+          ReadonlyArray<{
+            readonly requestId: string;
+            readonly response: WorkerInteractionResponse;
+          }>
+        >([]);
+        const shouldFault = yield* Ref.make(false);
+        const ctx = yield* setup({
+          fake: {
+            respondToPrompt: (requestId, response) =>
+              Effect.gen(function* () {
+                if (yield* Ref.get(shouldFault)) {
+                  return yield* Effect.fail(new ToolFault({ reason: 'ClaudeExited' }));
+                }
+                yield* Ref.update(received, (all) => [...all, { requestId, response }]);
+              }),
+          },
+        });
+
+        // No active interaction -> StaleRequest.
+        assert.deepEqual(
+          yield* Effect.flip(
+            ctx.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'allow' }),
+          ),
+          new InteractionError({ reason: 'StaleRequest' }),
+        );
+
+        const active = approval('req-1');
+        yield* ctx.fake.emit({ _tag: 'InteractionRequested', interaction: active });
+        yield* eventually(
+          Stream.runHead(ctx.worker.status).pipe(Effect.map(Option.getOrUndefined)),
+          (summary) => summary?.activeInteraction?.requestId === 'req-1',
+        );
+
+        // Wrong requestId -> StaleRequest.
+        assert.deepEqual(
+          yield* Effect.flip(
+            ctx.worker.respondToPrompt('req-other', { kind: 'approval', optionId: 'allow' }),
+          ),
+          new InteractionError({ reason: 'StaleRequest' }),
+        );
+
+        // Wrong kind -> InvalidResponse.
+        assert.deepEqual(
+          yield* Effect.flip(
+            ctx.worker.respondToPrompt('req-1', { kind: 'question', cancelled: true, answers: {} }),
+          ),
+          new InteractionError({ reason: 'InvalidResponse' }),
+        );
+
+        // Unknown approval optionId -> InvalidResponse.
+        assert.deepEqual(
+          yield* Effect.flip(
+            ctx.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'bogus' }),
+          ),
+          new InteractionError({ reason: 'InvalidResponse' }),
+        );
+
+        // Valid response forwards without optimistically clearing activeInteraction.
+        yield* ctx.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'allow' });
+        assert.deepEqual(yield* Ref.get(received), [
+          { requestId: 'req-1', response: { kind: 'approval', optionId: 'allow' } },
+        ]);
+        const stillActive = yield* Stream.runHead(ctx.worker.status).pipe(
+          Effect.map(Option.getOrUndefined),
+        );
+        assert.equal(stillActive?.activeInteraction?.requestId, 'req-1');
+
+        // ToolFault from worker.respondToPrompt routes through onFault and re-fails.
+        yield* Ref.set(shouldFault, true);
+        const faulted = yield* Effect.forkChild(ctx.worker.fault);
+        const failure = yield* Effect.flip(
+          ctx.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'allow' }),
+        );
+        assert.deepEqual(failure, new ToolFault({ reason: 'ClaudeExited' }));
+        assert.deepEqual(yield* Fiber.join(faulted), new ToolFault({ reason: 'ClaudeExited' }));
+        const afterFault = yield* Stream.runHead(ctx.worker.status).pipe(
+          Effect.map(Option.getOrUndefined),
+        );
+        assert.equal(afterFault?.activeInteraction, null);
+        assert.equal(afterFault?.status, 'failed');
+      }),
+    ));
+
+  it('turns a defect in worker.respondToPrompt into WorkerDefect and faults the session', () =>
+    run(
+      Effect.gen(function* () {
+        const ctx = yield* setup({
+          fake: {
+            snapshot: { busy: true, activeInteraction: approval('req-1') },
+            respondToPrompt: () => Effect.die(new Error('boom')),
+          },
+        });
+        const faulted = yield* Effect.forkChild(ctx.worker.fault);
+        const failure = yield* Effect.flip(
+          ctx.worker.respondToPrompt('req-1', { kind: 'approval', optionId: 'allow' }),
+        );
+        assert.deepEqual(failure, new ToolFault({ reason: 'WorkerDefect' }));
+        assert.deepEqual(yield* Fiber.join(faulted), new ToolFault({ reason: 'WorkerDefect' }));
+        const afterFault = yield* Stream.runHead(ctx.worker.status).pipe(
+          Effect.map(Option.getOrUndefined),
+        );
+        assert.equal(afterFault?.activeInteraction, null);
+        assert.equal(afterFault?.status, 'failed');
       }),
     ));
 });

@@ -10,9 +10,11 @@ import {
   ForwardInput,
   ForwardResult,
   forwardToolName,
+  type InteractionError,
   type Skill,
   type SkillsUnavailable,
   type TranscriptMessage,
+  type WorkerInteractionResponse,
   type WorkerSummary,
 } from './schema.ts';
 import { makeWorkerSession } from './session.ts';
@@ -76,6 +78,15 @@ export interface WorkerHandle {
    * kept.
    */
   readonly skills: Effect.Effect<ReadonlyArray<Skill>, SkillsUnavailable>;
+  /**
+   * Answers or dismisses the worker's currently active interaction prompt. Fails with
+   * `InteractionError` when the worker does not support prompts or the request/response is stale
+   * or invalid, or with `ToolFault` if the worker faults while handling it.
+   */
+  readonly respondToPrompt: (
+    requestId: string,
+    response: WorkerInteractionResponse,
+  ) => Effect.Effect<void, InteractionError | ToolFault>;
 }
 
 export interface ForwardAgentTool {
@@ -146,6 +157,7 @@ export const forwardAgentTool = (
         fault: session.fault,
         sessionId: session.sessionId,
         skills: session.skills,
+        respondToPrompt: session.respondToPrompt,
       },
     };
   });

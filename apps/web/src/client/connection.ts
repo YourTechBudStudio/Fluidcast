@@ -1,14 +1,15 @@
-import { Layer } from 'effect';
+import { Effect, Layer } from 'effect';
+import { FetchHttpClient } from 'effect/http';
 
 import type { Transport } from '@yourtechbudstudio/fluidcast-client';
 import { WorkerFeed } from '@yourtechbudstudio/fluidcast-react';
 
 import { httpTransport } from './transport';
-import { readSkills, watchTranscript, watchWorker } from './workers';
+import { readSkills, respondToWorkerPrompt, watchTranscript, watchWorker } from './workers';
 
 /**
- * The player's connection to one reference-backend session: its HTTP transport, Worker streams and the worker's
- * skills. Build it once per session (the player keys its instance on this object's identity).
+ * The player's connection to one reference-backend session: its HTTP transport, Worker streams, the worker's
+ * skills and answers to its prompts. Build it once per session (the player keys its instance on this object's identity).
  */
 export const referenceConnection = (sessionId: string): Layer.Layer<Transport | WorkerFeed> =>
   Layer.merge(
@@ -19,6 +20,10 @@ export const referenceConnection = (sessionId: string): Layer.Layer<Transport | 
         status: () => watchWorker(sessionId),
         transcript: () => watchTranscript(sessionId),
         skills: () => readSkills(sessionId),
+        respondToPrompt: (requestId, response) =>
+          respondToWorkerPrompt(sessionId, requestId, response).pipe(
+            Effect.provide(FetchHttpClient.layer),
+          ),
       }),
     ),
   );

@@ -1,15 +1,24 @@
-import { Effect, Schema, type Scope, Stream } from 'effect';
+import { Effect, Option, Schema, type Scope, Stream } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientRequest, type HttpClientError } from 'effect/http';
 
-import { sessionPaths, SkillsJson, skillsStatus } from '@fluidcast/app-contract';
+import {
+  sessionPaths,
+  SkillsJson,
+  skillsStatus,
+  WorkerInteractionBody,
+  WorkerInteractionFailure,
+  workerInteractionStatus,
+} from '@fluidcast/app-contract';
 import type { TransportError } from '@yourtechbudstudio/fluidcast-client';
 import {
+  type InteractionError,
   TranscriptMessage,
   WorkerSummary,
   type Skill,
+  type WorkerInteractionResponse,
 } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
-import { fromStatus, isTransportError, sseStream, toTransportError } from './http';
+import { failureOf, fromStatus, isTransportError, sseStream, toTransportError } from './http';
 
 /** Runs a stream with its own HTTP client, scoped to the stream, so ending the stream aborts the request. */
 const withClient = <A, E>(
@@ -30,7 +39,7 @@ const watch = <A>(path: string, schema: Schema.Decoder<A>) =>
     }),
   );
 
-/** The session's worker status: its summary now, then again whenever its status, session ID or background-task count changes. */
+/** The session's worker status: its summary now, then again on each change. */
 export const watchWorker = (sessionId: string): Stream.Stream<WorkerSummary, TransportError> =>
   watch(sessionPaths(sessionId).worker, WorkerSummary);
 
@@ -57,3 +66,34 @@ export const readSkills = (
     if (response.status !== skillsStatus.ok) return yield* fromStatus(response.status);
     return yield* Effect.flatMap(response.text, Schema.decodeEffect(SkillsJson));
   }).pipe(Effect.scoped, Effect.mapError(toTransportError), Effect.provide(FetchHttpClient.layer));
+
+const encodeResponse = HttpClientRequest.schemaBodyJson(WorkerInteractionBody);
+
+/**
+ * Answers the worker's active prompt. Success means the worker took the answer; the status stream says when the
+ * prompt closes. A prompt or an answer that is no longer valid fails with `InteractionError`.
+ */
+export const respondToWorkerPrompt = (
+  sessionId: string,
+  requestId: string,
+  answer: WorkerInteractionResponse,
+): Effect.Effect<void, InteractionError | TransportError, HttpClient.HttpClient> =>
+  Effect.gen(function* () {
+    const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+    const response = yield* client.execute(
+      yield* encodeResponse(
+        HttpClientRequest.post(sessionPaths(sessionId).workerInteraction(requestId)),
+        answer,
+      ),
+    );
+    if (response.status === workerInteractionStatus.resolved) return;
+    const failure = yield* failureOf(WorkerInteractionFailure, response);
+    if (Option.isSome(failure) && failure.value._tag === 'InteractionError')
+      return yield* failure.value;
+    return yield* fromStatus(response.status);
+  }).pipe(
+    Effect.scoped,
+    Effect.mapError((error) =>
+      error._tag === 'InteractionError' ? error : toTransportError(error),
+    ),
+  );

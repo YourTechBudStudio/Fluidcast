@@ -124,8 +124,18 @@ const MUST_SHOW: ReadonlySet<StatusMoment> = new Set<StatusMoment>([
 export const statusLineMustShow = (moment: StatusMoment): boolean =>
   isErrorMoment(moment) || MUST_SHOW.has(moment);
 
-/** Which controls the composer offers. */
-export type ComposerMode = 'compose' | 'busy' | 'retry' | 'retryClip' | 'offline';
+/**
+ * Which controls the composer offers. `redirect` and `redirectClip` are `busy` and `retryClip` that still take a
+ * message, which interrupts first: the player offers them while a worker prompt is open.
+ */
+export type ComposerMode =
+  | 'compose'
+  | 'busy'
+  | 'redirect'
+  | 'retry'
+  | 'retryClip'
+  | 'redirectClip'
+  | 'offline';
 
 export type TimelineRow =
   /**

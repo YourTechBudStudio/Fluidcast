@@ -1,7 +1,7 @@
 /**
- * JSON-RPC over an app-server transport: requests with IDs, notifications, and the server's own
- * requests, each answered at once with a decline or cancel so nothing waits on a human. The
- * app-server's framing has no `jsonrpc` field. Internal.
+ * JSON-RPC over an app-server transport: requests with IDs, notifications, and interactive server
+ * requests (falling back to `declineReply` for unsupported request types). The app-server's
+ * framing has no `jsonrpc` field. Internal.
  */
 import { Cause, Data, Deferred, Effect, Queue, Stream, type Scope } from 'effect';
 
@@ -19,6 +19,30 @@ export class RpcFailure extends Data.TaggedError('RpcFailure')<{
 /** The process ended before answering. */
 export class RpcClosed extends Data.TaggedError('RpcClosed') {}
 
+export type ServerRequestReply =
+  | { readonly result: unknown }
+  | { readonly error: { readonly code: number; readonly message: string } };
+
+export interface ServerRequest {
+  readonly id: string | number;
+  readonly method: string;
+  readonly params: unknown;
+  readonly respond: (reply: ServerRequestReply) => Effect.Effect<void>;
+}
+
+export interface MakeRpcOptions {
+  /**
+   * Optional interactive server-request handler. Return `true` if claimed (the handler will call
+   * `req.respond(...)` asynchronously), or `false` to fall back to `declineReply`.
+   */
+  readonly onServerRequest?: (req: ServerRequest) => Effect.Effect<boolean>;
+  /**
+   * Optional notification hook run in wire order before enqueueing into `notifications`, so
+   * `onServerRequest` sees earlier notifications from the same burst without racing.
+   */
+  readonly onNotification?: (notification: Notification) => Effect.Effect<void>;
+}
+
 export interface Rpc {
   readonly request: (
     method: string,
@@ -29,18 +53,14 @@ export interface Rpc {
   readonly notifications: Stream.Stream<Notification>;
 }
 
-/** Why Fluidcast declines: it runs unattended, so no human can answer. */
-const unattended = 'Fluidcast runs Codex unattended: no one can answer this request.';
+/** Why Fluidcast declines: the request type is not supported interactively. */
+const unsupportedRequest = 'Fluidcast does not support this Codex server request.';
 
 /**
- * The reply to a server request: the decline or cancel each request type expects, or an error
- * where its type has none. Every request is answered, so nothing waits on a human.
+ * The default reply to a server request when no interactive handler claims it: the decline or
+ * cancel each request type expects, or an error where its type has none.
  */
-export const declineReply = (
-  method: string,
-):
-  | { readonly result: unknown }
-  | { readonly error: { readonly code: number; readonly message: string } } => {
+export const declineReply = (method: string): ServerRequestReply => {
   switch (method) {
     case 'item/commandExecution/requestApproval':
     case 'item/fileChange/requestApproval':
@@ -51,14 +71,14 @@ export const declineReply = (
       return { result: { action: 'decline', content: null, ['_meta']: null } };
     case 'item/tool/call':
       return {
-        result: { contentItems: [{ type: 'inputText', text: unattended }], success: false },
+        result: { contentItems: [{ type: 'inputText', text: unsupportedRequest }], success: false },
       };
     case 'applyPatchApproval':
     case 'execCommandApproval':
-      return { result: { decision: { denied: { rejection: unattended } } } };
+      return { result: { decision: { denied: { rejection: unsupportedRequest } } } };
     default:
       // Permission grants, auth refresh, attestation and anything newer: no decline exists.
-      return { error: { code: -32603, message: unattended } };
+      return { error: { code: -32603, message: unsupportedRequest } };
   }
 };
 
@@ -76,7 +96,10 @@ const parse = (line: string): Incoming | undefined => {
 };
 
 /** A JSON-RPC client over `transport` for the scope: its reader runs until the transport ends. */
-export const makeRpc = (transport: Transport): Effect.Effect<Rpc, never, Scope.Scope> =>
+export const makeRpc = (
+  transport: Transport,
+  options?: MakeRpcOptions,
+): Effect.Effect<Rpc, never, Scope.Scope> =>
   Effect.gen(function* () {
     const pending = new Map<
       number,
@@ -90,18 +113,38 @@ export const makeRpc = (transport: Transport): Effect.Effect<Rpc, never, Scope.S
     const notifications = yield* Queue.unbounded<Notification, Cause.Done>();
     const send = (message: unknown) => transport.write(JSON.stringify(message));
 
+    const decline = (reqId: string | number, method: string): Effect.Effect<void> =>
+      send({ id: reqId, ...declineReply(method) }).pipe(
+        Effect.andThen(Effect.logWarning('codex server request declined')),
+        Effect.annotateLogs({ method }),
+      );
+
     const onMessage = (message: Incoming): Effect.Effect<void> => {
       const method = message['method'];
       const id = message['id'];
       if (typeof method === 'string') {
-        if (id === undefined)
-          return Queue.offer(notifications, { method, params: message['params'] }).pipe(
-            Effect.asVoid,
-          );
-        return send({ id, ...declineReply(method) }).pipe(
-          Effect.andThen(Effect.logWarning('codex server request declined')),
-          Effect.annotateLogs({ method }),
-        );
+        if (id === undefined) {
+          const notification: Notification = { method, params: message['params'] };
+          return (
+            options?.onNotification !== undefined
+              ? options.onNotification(notification)
+              : Effect.void
+          ).pipe(Effect.andThen(Queue.offer(notifications, notification)), Effect.asVoid);
+        }
+        const reqId = typeof id === 'string' || typeof id === 'number' ? id : String(id);
+        if (options?.onServerRequest !== undefined) {
+          let replied = false;
+          const respond = (reply: ServerRequestReply) =>
+            Effect.suspend(() => {
+              if (replied || closed) return Effect.void;
+              replied = true;
+              return send({ id: reqId, ...reply });
+            });
+          return options
+            .onServerRequest({ id: reqId, method, params: message['params'], respond })
+            .pipe(Effect.flatMap((claimed) => (claimed ? Effect.void : decline(reqId, method))));
+        }
+        return decline(reqId, method);
       }
       const waiting = typeof id === 'number' ? pending.get(id) : undefined;
       if (waiting === undefined) return Effect.void;
@@ -178,7 +221,7 @@ export const initialize = (rpc: Rpc) =>
   rpc
     .request('initialize', {
       clientInfo: { name: 'fluidcast', title: 'Fluidcast', version: '0.0.0' },
-      capabilities: null,
+      capabilities: { experimentalApi: true },
     })
     .pipe(Effect.andThen(rpc.notify('initialized')));
 

@@ -85,6 +85,8 @@ export interface FakeWorkerOptions {
   readonly observe?: Stream.Stream<WorkerObservation, ToolFault>;
   /** Default: no skills. */
   readonly skills?: Worker['skills'];
+  /** Optional `respondToPrompt` handler (omit to simulate a non-interactive worker). */
+  readonly respondToPrompt?: Worker['respondToPrompt'];
 }
 
 export const fakeWorker = (options: FakeWorkerOptions = {}) =>
@@ -100,6 +102,12 @@ export const fakeWorker = (options: FakeWorkerOptions = {}) =>
       busy: options.snapshot?.busy ?? false,
       backgroundTasks: options.snapshot?.backgroundTasks ?? 0,
       history: options.snapshot?.history ?? [],
+      ...(options.snapshot?.activeInteraction === undefined
+        ? {}
+        : { activeInteraction: options.snapshot.activeInteraction }),
+      ...(options.snapshot?.waitingInteractions === undefined
+        ? {}
+        : { waitingInteractions: options.snapshot.waitingInteractions }),
     };
 
     const emit = (...events: ReadonlyArray<WorkerObservation>) =>
@@ -142,6 +150,9 @@ export const fakeWorker = (options: FakeWorkerOptions = {}) =>
       observe: options.observe ?? defaultObserve,
       send: options.send ?? defaultSend,
       skills: options.skills ?? Effect.succeed([]),
+      ...(options.respondToPrompt === undefined
+        ? {}
+        : { respondToPrompt: options.respondToPrompt }),
     };
 
     return {

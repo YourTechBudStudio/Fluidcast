@@ -4,7 +4,15 @@ import type { Effect, Stream } from 'effect';
 import type { ToolFault } from '@yourtechbudstudio/fluidcast-harness';
 
 import { oneThinkingPerStretch } from './content.ts';
-import type { Modifier, Skill, SkillsUnavailable, TranscriptEntry } from './schema.ts';
+import type {
+  InteractionError,
+  Modifier,
+  Skill,
+  SkillsUnavailable,
+  TranscriptEntry,
+  WorkerInteraction,
+  WorkerInteractionResponse,
+} from './schema.ts';
 
 /**
  * One message for the worker. `id` is a UUID the worker reports back in `Consumed` and on the
@@ -52,6 +60,16 @@ export interface WorkerSnapshot {
   readonly backgroundTasks: number;
   /** The worker's normalized transcript history up to the moment of this snapshot. */
   readonly history: ReadonlyArray<WorkerEntry>;
+  /** The active interaction waiting for listener input at attach time, or `null` if none. */
+  readonly activeInteraction?: WorkerInteraction | null;
+  /**
+   * How many additional host-owned interactions are queued behind `activeInteraction` at attach
+   * time; `0` if none. Prompts included in this count are host-owned: the host must emit
+   * `InteractionRequested` when each one is promoted and emit `InteractionQueueChanged` with the
+   * updated count. A prompt must never be both counted here and already emitted via
+   * `InteractionRequested` to the same observer.
+   */
+  readonly waitingInteractions?: number;
 }
 
 /** Live updates a worker emits on `Worker.observe` after its initial `WorkerSnapshot`. */
@@ -75,7 +93,26 @@ export type WorkerEvent =
    * The agent's ID for a new session, once, before or with the first turn's entries. The agent
    * owns the ID: a new worker has `sessionId: null` in its snapshot until this arrives.
    */
-  | { readonly _tag: 'SessionStarted'; readonly sessionId: string };
+  | { readonly _tag: 'SessionStarted'; readonly sessionId: string }
+  /**
+   * A worker prompt requiring listener approval or structured answers. A host either manages its own
+   * queue (emitting `InteractionRequested` only when a prompt becomes active and reporting queued
+   * prompts via `waitingInteractions` / `InteractionQueueChanged`) or delegates queuing to
+   * `WorkerSession` (emitting `InteractionRequested` as prompts arrive—and immediately after the
+   * initial `Snapshot` for any prompts already queued behind `activeInteraction` at attach time—and
+   * leaving `waitingInteractions` at `0`). Never count a prompt in `waitingInteractions` and also
+   * emit `InteractionRequested` for it to the same observer.
+   */
+  | { readonly _tag: 'InteractionRequested'; readonly interaction: WorkerInteraction }
+  /** A previously requested interaction has been resolved, cancelled, or aborted. */
+  | { readonly _tag: 'InteractionResolved'; readonly requestId: string }
+  /**
+   * How many host-owned interactions are waiting behind the active one, whenever that changes.
+   * Hosts that report a non-zero `WorkerSnapshot.waitingInteractions` must emit this event as their
+   * queue shrinks or grows, and must emit `InteractionRequested` when each host-queued prompt is
+   * promoted.
+   */
+  | { readonly _tag: 'InteractionQueueChanged'; readonly waiting: number };
 
 /** One item on `Worker.observe`: the initial `WorkerSnapshot` followed by live `WorkerEvent`s. */
 export type WorkerObservation = WorkerSnapshot | WorkerEvent;
@@ -103,6 +140,14 @@ export interface Worker {
    * its own. Starts no turn. Fails with `SkillsUnavailable` when they cannot be listed in time.
    */
   readonly skills: Effect.Effect<ReadonlyArray<Skill>, SkillsUnavailable>;
+  /**
+   * Answers or dismisses the worker's currently active interaction prompt. Optional: workers that
+   * do not support interactive prompts omit it.
+   */
+  readonly respondToPrompt?: (
+    requestId: string,
+    response: WorkerInteractionResponse,
+  ) => Effect.Effect<void, InteractionError | ToolFault>;
 }
 
 /**

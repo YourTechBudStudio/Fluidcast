@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import type { Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type {
+  Options,
+  PermissionUpdate,
+  SDKMessage,
+  SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
 import { Effect, Exit, Fiber, Queue, Ref, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 
@@ -179,13 +184,12 @@ const sessionId = 'b0a1c2d3-0000-4000-8000-000000000001';
 const worker = { cwd: '/work', resume: undefined };
 
 describe('connectWith', () => {
-  it('passes exactly the agreed query options', () => {
+  it('passes exactly the agreed query options without disallowing AskUserQuestion', () => {
     assert.deepEqual(queryOptions({ executable, environment }, worker), {
       cwd: '/work',
       pathToClaudeCodeExecutable: executable,
-      permissionMode: 'auto',
+      permissionMode: 'default',
       settingSources: ['user', 'project', 'local'],
-      disallowedTools: ['AskUserQuestion'],
       forwardSubagentText: true,
       agentProgressSummaries: true,
       env: {
@@ -208,7 +212,6 @@ describe('connectWith', () => {
         effort: 'high',
         permissionMode: 'acceptEdits',
         settingSources: ['user', 'project', 'local'],
-        disallowedTools: ['AskUserQuestion'],
         forwardSubagentText: true,
         agentProgressSummaries: true,
         env: {
@@ -235,7 +238,8 @@ describe('connectWith', () => {
         const fake = fakeQuery([], true);
         const inbox = yield* Queue.unbounded<InternalMessage>();
         const consumer = yield* consume(
-          connectWith(fake.query, { executable, environment })(worker, Stream.fromQueue(inbox)),
+          connectWith(fake.query, { executable, environment })(worker, Stream.fromQueue(inbox))
+            .events,
         );
         yield* Queue.offer(inbox, {
           id: 'b0a1c2d3-0000-4000-8000-00000000000a',
@@ -259,7 +263,7 @@ describe('connectWith', () => {
       Effect.gen(function* () {
         const fake = fakeQuery([say('Bye.', ['m1'])]);
         const consumer = yield* consume(
-          connectWith(fake.query, { executable, environment })(worker, Stream.empty),
+          connectWith(fake.query, { executable, environment })(worker, Stream.empty).events,
         );
         assert.deepEqual(
           yield* Fiber.await(consumer.fiber),
@@ -275,7 +279,7 @@ describe('connectWith', () => {
       Effect.gen(function* () {
         const fake = fakeQuery([say('Working.')], true);
         const consumer = yield* consume(
-          connectWith(fake.query, { executable, environment })(worker, Stream.never),
+          connectWith(fake.query, { executable, environment })(worker, Stream.never).events,
         );
         yield* flush;
         const exit = yield* Fiber.interrupt(consumer.fiber).pipe(
@@ -295,12 +299,201 @@ describe('connectWith', () => {
           throw new Error('spawn failed');
         };
         const consumer = yield* consume(
-          connectWith(query, { executable, environment })(worker, Stream.never),
+          connectWith(query, { executable, environment })(worker, Stream.never).events,
         );
         assert.deepEqual(
           yield* Fiber.await(consumer.fiber),
           Exit.fail(new ToolFault({ reason: 'ClaudeStartup' })),
         );
+      }),
+    ));
+
+  it('routes canUseTool approvals (allow_once, allow_always with session-only suggestions, deny) and questions', () =>
+    run(
+      Effect.gen(function* () {
+        const fake = fakeQuery([], true);
+        const conn = connectWith(fake.query, { executable, environment })(worker, Stream.never);
+        const consumer = yield* consume(conn.events);
+        yield* flush;
+
+        const canUseTool = fake.calls.options[0]?.canUseTool;
+        assert.ok(canUseTool !== undefined);
+
+        // 1. Approval with suggestions -> allow_always rewrites destination to 'session'.
+        const suggestions: Array<PermissionUpdate> = [
+          { type: 'setMode', mode: 'acceptEdits', destination: 'userSettings' },
+        ];
+        const controller1 = new AbortController();
+        const approvalPromise = canUseTool(
+          'Bash',
+          { command: 'ls -la', cwd: '/work' },
+          {
+            signal: controller1.signal,
+            suggestions,
+            toolUseID: 'tu-1',
+          },
+        );
+        yield* flush;
+        const events1 = yield* consumer.events;
+        const requested1 = events1.find((e) => e._tag === 'InteractionRequested');
+        assert.equal(requested1?._tag, 'InteractionRequested');
+        assert.equal(requested1.interaction.kind, 'approval');
+        assert.equal(requested1.interaction.command, 'ls -la');
+        assert.deepEqual(
+          requested1.interaction.options.map((o) => o.id),
+          ['allow_once', 'allow_always', 'deny'],
+        );
+
+        yield* conn.respondToPrompt!(requested1.interaction.requestId, {
+          kind: 'approval',
+          optionId: 'allow_always',
+        });
+        const approvalResult = yield* Effect.promise(() => approvalPromise);
+        assert.deepEqual(approvalResult, {
+          behavior: 'allow',
+          updatedInput: { command: 'ls -la', cwd: '/work' },
+          updatedPermissions: [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }],
+        });
+
+        // 2. AskUserQuestion -> answered, stripping (Recommended) into option.recommended.
+        const controller2 = new AbortController();
+        const qInput = {
+          questions: [
+            {
+              header: 'Database',
+              question: 'Which DB?',
+              multiSelect: false,
+              options: [
+                { label: 'Postgres (Recommended)', description: 'Relational' },
+                { label: 'SQLite', description: null },
+              ],
+            },
+          ],
+        };
+        const questionPromise = canUseTool('AskUserQuestion', qInput, {
+          signal: controller2.signal,
+          toolUseID: 'tu-2',
+        });
+        yield* flush;
+        const events2 = yield* consumer.events;
+        const requested2 = events2.filter((e) => e._tag === 'InteractionRequested').at(-1);
+        assert.equal(requested2?._tag, 'InteractionRequested');
+        assert.equal(requested2.interaction.kind, 'question');
+        assert.equal(requested2.interaction.questions[0]?.options[0]?.label, 'Postgres');
+        assert.equal(requested2.interaction.questions[0]?.options[0]?.recommended, true);
+        assert.equal(requested2.interaction.questions[0]?.options[0]?.id, 'Postgres (Recommended)');
+
+        yield* conn.respondToPrompt!(requested2.interaction.requestId, {
+          kind: 'question',
+          cancelled: false,
+          answers: { 'Which DB?': ['Postgres (Recommended)'] },
+        });
+        const questionResult = yield* Effect.promise(() => questionPromise);
+        assert.deepEqual(questionResult, {
+          behavior: 'allow',
+          updatedInput: { ...qInput, answers: { 'Which DB?': 'Postgres (Recommended)' } },
+        });
+
+        // 3. AskUserQuestion -> cancelled denies the tool call.
+        const controller3 = new AbortController();
+        const cancelledPromise = canUseTool('AskUserQuestion', qInput, {
+          signal: controller3.signal,
+          toolUseID: 'tu-3',
+        });
+        yield* flush;
+        const requested3 = (yield* consumer.events)
+          .filter((e) => e._tag === 'InteractionRequested')
+          .at(-1);
+        assert.equal(requested3?._tag, 'InteractionRequested');
+        yield* conn.respondToPrompt!(requested3.interaction.requestId, {
+          kind: 'question',
+          cancelled: true,
+          answers: {},
+        });
+        const cancelledResult = yield* Effect.promise(() => cancelledPromise);
+        assert.equal(cancelledResult.behavior, 'deny');
+        yield* flush;
+
+        // 4. EnterPlanMode and ExitPlanMode both deny immediately without emitting InteractionRequested.
+        const beforePlan = (yield* consumer.events).length;
+        const enterPlanResult = yield* Effect.promise(() =>
+          canUseTool(
+            'EnterPlanMode',
+            {},
+            { signal: new AbortController().signal, toolUseID: 'tu-4a' },
+          ),
+        );
+        assert.equal(enterPlanResult.behavior, 'deny');
+        const planResult = yield* Effect.promise(() =>
+          canUseTool(
+            'ExitPlanMode',
+            { plan: '# Plan' },
+            { signal: new AbortController().signal, toolUseID: 'tu-4b' },
+          ),
+        );
+        assert.equal(planResult.behavior, 'deny');
+        yield* flush;
+        assert.equal((yield* consumer.events).length, beforePlan);
+
+        // 5. suppressAlwaysAllowRule omits allow_always, defaultToNo puts Deny on digit 1, and
+        //    Edit with decisionReason preserves parseable input JSON in detail while surfacing reason in title.
+        const editInput = {
+          file_path: '/work/a.ts',
+          old_string: 'const a = 1;',
+          new_string: 'const a = 2;',
+        };
+        const editPromise = canUseTool('Edit', editInput, {
+          signal: new AbortController().signal,
+          suggestions,
+          suppressAlwaysAllowRule: true,
+          defaultToNo: true,
+          decisionReason: 'Outside workspace',
+          toolUseID: 'tu-edit',
+        });
+        yield* flush;
+        const editReq = (yield* consumer.events)
+          .filter((e) => e._tag === 'InteractionRequested')
+          .at(-1);
+        assert.equal(editReq?._tag, 'InteractionRequested');
+        assert.equal(editReq.interaction.kind, 'approval');
+        assert.ok(editReq.interaction.title.includes('Outside workspace'));
+        assert.deepEqual(JSON.parse(editReq.interaction.detail!), editInput);
+        assert.deepEqual(
+          editReq.interaction.options.map((o) => [o.id, o.shortcutDigit]),
+          [
+            ['deny', 1],
+            ['allow_once', 2],
+          ],
+        );
+        yield* conn.respondToPrompt!(editReq.interaction.requestId, {
+          kind: 'approval',
+          optionId: 'deny',
+        });
+        assert.equal((yield* Effect.promise(() => editPromise)).behavior, 'deny');
+
+        // 6. Abort signal resolves with deny and emits InteractionResolved.
+        const controller5 = new AbortController();
+        const abortedPromise = canUseTool(
+          'Edit',
+          { file_path: '/work/a.ts' },
+          { signal: controller5.signal, toolUseID: 'tu-5' },
+        );
+        yield* flush;
+        controller5.abort();
+        const abortedResult = yield* Effect.promise(() => abortedPromise);
+        assert.equal(abortedResult.behavior, 'deny');
+        yield* flush;
+
+        // 6. Scope teardown denies any remaining pending canUseTool promise.
+        const danglingPromise = canUseTool(
+          'Write',
+          { file_path: '/work/b.ts' },
+          { signal: new AbortController().signal, toolUseID: 'tu-6' },
+        );
+        yield* flush;
+        yield* Fiber.interrupt(consumer.fiber);
+        const closedResult = yield* Effect.promise(() => danglingPromise);
+        assert.equal(closedResult.behavior, 'deny');
       }),
     ));
 });

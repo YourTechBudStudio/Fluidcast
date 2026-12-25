@@ -34,7 +34,7 @@ export const Item = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         path: Schema.String,
-        kind: maybe(Schema.Struct({ type: Schema.String })),
+        kind: maybe(Schema.Struct({ type: Schema.String, move_path: maybe(Schema.String) })),
         diff: maybe(Schema.String),
       }),
     ),
@@ -119,6 +119,10 @@ const RateLimitsNotification = Schema.Struct({
   rateLimits: Schema.Struct({ primary: maybe(Window), secondary: maybe(Window) }),
 });
 
+const ServerRequestResolvedNotification = Schema.Struct({
+  requestId: Schema.Union([Schema.String, Schema.Number]),
+});
+
 /** One server notification, as received. */
 export interface Notification {
   readonly method: string;
@@ -148,7 +152,8 @@ export type Frame =
       readonly plan: ReadonlyArray<{ readonly step: string; readonly status: string }>;
     }
   /** The reset time of a usage window that is full, if any (the later one when both are). */
-  | { readonly _tag: 'RateLimits'; readonly fullResetsAt: number | undefined };
+  | { readonly _tag: 'RateLimits'; readonly fullResetsAt: number | undefined }
+  | { readonly _tag: 'ServerRequestResolved'; readonly requestId: string };
 
 const decode =
   <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S) =>
@@ -160,6 +165,7 @@ const decodeItem = decode(ItemNotification);
 const decodeStatus = decode(StatusNotification);
 const decodePlan = decode(PlanNotification);
 const decodeRateLimits = decode(RateLimitsNotification);
+const decodeServerRequestResolved = decode(ServerRequestResolvedNotification);
 
 const fullResetsAt = (
   windows: ReadonlyArray<typeof Window.Type | null | undefined>,
@@ -234,6 +240,10 @@ export const frameOf = (method: string, params: unknown): Frame | undefined => {
           fullResetsAt: fullResetsAt([limits.rateLimits.primary, limits.rateLimits.secondary]),
         }
       );
+    }
+    case 'serverRequest/resolved': {
+      const resolved = decodeServerRequestResolved(params);
+      return resolved && { _tag: 'ServerRequestResolved', requestId: String(resolved.requestId) };
     }
     default:
       return undefined;

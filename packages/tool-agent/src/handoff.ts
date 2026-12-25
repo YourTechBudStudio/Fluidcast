@@ -293,13 +293,12 @@ export const renderConversation = (entries: ReadonlyArray<ConversationEntry>): s
 
 /** The standing instructions that close a hand-off, each one line. */
 const instruction = {
-  unattended:
-    '- You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.',
+  voiceOnly:
+    '- The user hears and sees your response only through the voice, in pieces, so include everything needed in it.',
   voiceAddsNothing:
     '- The voice adds nothing of its own. When the user asks to slow down, repeat or re-explain something, do it in your response.',
   correctMisrepresentation:
     '- If anything said or shown to the user misrepresents your work, correct it in your response.',
-  noAskUserQuestion: '- Do not use the AskUserQuestion tool.',
 } as const;
 
 /** The default text the worker receives. Nothing is XML-escaped. */
@@ -326,10 +325,9 @@ export const renderHandoff = (handoff: Omit<Handoff, 'rendered' | 'modifiers'>):
     '',
     "Respond to the user's latest words. They are the user's own, and take precedence over anything the voice said or showed.",
     '',
-    instruction.unattended,
+    instruction.voiceOnly,
     instruction.voiceAddsNothing,
     instruction.correctMisrepresentation,
-    instruction.noAskUserQuestion,
   ].join('\n');
 };
 
@@ -361,7 +359,7 @@ export const renderSkillHandoff = (
       ].join('\n'),
     );
   }
-  blocks.push(['Rules:', instruction.unattended, instruction.noAskUserQuestion].join('\n'));
+  blocks.push(['Rules:', instruction.voiceOnly].join('\n'));
   const text = blocks.join('\n\n');
   return words === '' ? `\n${text}` : text;
 };

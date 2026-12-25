@@ -6,7 +6,10 @@ import { routes, SessionStatusJson, StartFailed, type StartRequest } from '@flui
 import { SpeechSynthesizer } from '@yourtechbudstudio/fluidcast-core/speech';
 import { layer as harnessLayer, Session, SummaryModel } from '@yourtechbudstudio/fluidcast-harness';
 import type { Worker, WorkerEntry, WorkerHandle } from '@yourtechbudstudio/fluidcast-tool-agent';
-import type { WorkerSummary } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
+import {
+  InteractionError,
+  type WorkerSummary,
+} from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
 import type { ClaudeWorkerOptions } from '../workers/claude/index.ts';
 import type { CodexWorkerOptions } from '../workers/codex/index.ts';
@@ -47,6 +50,8 @@ export const fakeWorkerHandle = (sessionId: string | null = 'worker-session'): W
     status: 'idle',
     sessionId,
     backgroundTasks: 0,
+    activeInteraction: null,
+    waitingInteractions: 0,
   };
   return {
     status: Stream.concat(Stream.make(idle), Stream.never),
@@ -57,6 +62,7 @@ export const fakeWorkerHandle = (sessionId: string | null = 'worker-session'): W
     fault: Effect.never,
     sessionId: Effect.succeed(sessionId),
     skills: Effect.succeed([]),
+    respondToPrompt: () => Effect.fail(new InteractionError({ reason: 'Unsupported' })),
   };
 };
 

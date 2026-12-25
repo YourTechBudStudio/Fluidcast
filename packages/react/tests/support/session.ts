@@ -12,6 +12,8 @@ import {
   type Skill,
   type TranscriptEntry,
   type TranscriptMessage,
+  type InteractionError,
+  type WorkerInteractionResponse,
   type WorkerSummary,
 } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 import { askTool } from '@yourtechbudstudio/fluidcast-tool-ask';
@@ -87,6 +89,19 @@ export interface ScriptedSession {
   readonly pushWorkerStatus: (summary: Omit<WorkerSummary, '_tag'>) => Promise<void>;
   /** Appends transcript entries: open connections get them appended, later ones in their snapshot. */
   readonly pushTranscript: (...entries: ReadonlyArray<TranscriptEntry>) => Promise<void>;
+  /** Every answer to a worker prompt, in order, including failed ones. */
+  readonly promptAnswers: ReadonlyArray<{
+    readonly requestId: string;
+    readonly response: WorkerInteractionResponse;
+    /** How many commands had been sent by then. */
+    readonly afterCommands: number;
+  }>;
+  /** Makes answers to worker prompts fail with `error`, until cleared with `null`. */
+  readonly failPrompts: (error: InteractionError | TransportError | null) => void;
+  /** Holds answers to worker prompts unresolved (recorded, not yet settled) until released. */
+  readonly holdPrompts: () => Hold;
+  /** Makes fetching any line's audio fail with `error`, until cleared with `null`. */
+  readonly failSpeech: (error: TransportError | null) => void;
   /** Sends a command straight to the session, without a player: prepares state. */
   readonly drive: (command: Command) => Promise<void>;
   /** Makes `send` fail with `error` for commands tagged `tag`, until cleared with `failSend(tag, null)`. */
@@ -146,6 +161,8 @@ export async function scriptedSession(
     readonly start?: Parameters<typeof sessionLayer>[0]['start'];
     /** The worker's skills, or the failure reading them gives. None by default. */
     readonly skills?: ReadonlyArray<Skill> | TransportError;
+    /** `false` for a host that cannot answer worker prompts. */
+    readonly answersPrompts?: boolean;
   } = {},
 ): Promise<ScriptedSession> {
   const scope = await Effect.runPromise(Scope.make());
@@ -172,6 +189,7 @@ export async function scriptedSession(
 
   const commands: Array<Command> = [];
   const relayed: Array<{ subscription: number; message: SubscriptionMessage }> = [];
+  let speechFailure: TransportError | null = null;
   const failures = new Map<CommandTag, TransportError>();
   const sendHolds = new Map<CommandTag, Deferred.Deferred<void>>();
   let subscriptions = 0;
@@ -203,7 +221,14 @@ export async function scriptedSession(
         if (held) yield* Deferred.await(held);
         return yield* session.command(command);
       }),
-    speech: (actionId) => session.speech(actionId),
+    speech: (actionId) =>
+      Stream.unwrap(
+        Effect.suspend(() =>
+          speechFailure === null
+            ? Effect.succeed(session.speech(actionId))
+            : Effect.fail(speechFailure),
+        ),
+      ),
   });
 
   const status = await Effect.runPromise(SubscriptionRef.make<WorkerSummary | null>(null));
@@ -222,6 +247,9 @@ export async function scriptedSession(
       }),
     );
   const skills = options.skills ?? [];
+  const promptAnswers: Array<ScriptedSession['promptAnswers'][number]> = [];
+  let promptHold: Deferred.Deferred<void> | null = null;
+  let promptFailure: InteractionError | TransportError | null = null;
   const workerFeed = WorkerFeed.of({
     status: () =>
       feedRun(
@@ -254,6 +282,20 @@ export async function scriptedSession(
         skillReads++;
         return skills instanceof TransportError ? Effect.fail(skills) : Effect.succeed(skills);
       }),
+    ...(options.answersPrompts === false
+      ? {}
+      : {
+          respondToPrompt: (requestId: string, response: WorkerInteractionResponse) =>
+            Effect.suspend(() => {
+              promptAnswers.push({ requestId, response, afterCommands: commands.length });
+              const settled = Effect.suspend(() =>
+                promptFailure === null ? Effect.void : Effect.fail(promptFailure),
+              );
+              return promptHold === null
+                ? settled
+                : Effect.andThen(Deferred.await(promptHold), settled);
+            }),
+        }),
   });
 
   return {
@@ -277,6 +319,16 @@ export async function scriptedSession(
       ),
     pushTranscript: (...entries) =>
       Effect.runPromise(SubscriptionRef.update(transcript, (current) => [...current, ...entries])),
+    promptAnswers,
+    failPrompts: (error) => void (promptFailure = error),
+    holdPrompts: () => {
+      const held = hold((deferred) => {
+        if (promptHold === deferred) promptHold = null;
+      });
+      promptHold = held.deferred;
+      return { release: held.release };
+    },
+    failSpeech: (error) => void (speechFailure = error),
     drive: (command) => Effect.runPromise(session.command(command)),
     failSend: (tag, error) => {
       if (error === null) failures.delete(tag);

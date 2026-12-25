@@ -34,6 +34,8 @@ const setup = (options: {
   readonly replies?: (call: number) => string | undefined;
   readonly accepts?: (offer: number) => boolean;
   readonly schedule?: Schedule.Schedule<unknown>;
+  readonly paused?: Effect.Effect<boolean>;
+  readonly onStreamText?: Effect.Effect<void>;
 }) =>
   Effect.gen(function* () {
     const calls = yield* Ref.make<ReadonlyArray<Call>>([]);
@@ -58,6 +60,7 @@ const setup = (options: {
                 ? String(user?.content)
                 : user.content.map((part) => ('text' in part ? part.text : '')).join('');
             const all = yield* Ref.updateAndGet(calls, (previous) => [...previous, { at, lines }]);
+            if (options.onStreamText !== undefined) yield* options.onStreamText;
             const reply = (options.replies ?? (() => 'Comparing the retry designs.'))(all.length);
             if (reply === undefined) {
               return Stream.fail(
@@ -89,6 +92,7 @@ const setup = (options: {
           Ref.updateAndGet(offers, (previous) => [...previous, value]).pipe(
             Effect.map((all) => (options.accepts ?? (() => true))(all.length)),
           ),
+        ...(options.paused === undefined ? {} : { paused: options.paused }),
       }),
     );
     /** Moves the test clock to `seconds` after start, one second at a time. */
@@ -236,6 +240,48 @@ describe('progressLoop', () => {
         assert.equal(lines[0], 'Step 4.');
         assert.equal(lines.at(-2), `Bash({"command":"${'x'.repeat(120 - 12)})`);
         assert.equal(lines.at(-1), 'Subagent is searching.');
+        yield* loop.stop;
+      }),
+    ));
+
+  it('skips ticks while paused without advancing acceptedUpTo, and resumes once unpaused', () =>
+    run(
+      Effect.gen(function* () {
+        const paused = yield* Ref.make(true);
+        const loop = yield* setup({
+          entries: [text('Reading.')],
+          paused: Ref.get(paused),
+        });
+        yield* loop.advanceTo(25);
+        assert.deepEqual(yield* loop.calls, []);
+        assert.deepEqual(yield* loop.offers, []);
+
+        yield* Ref.set(paused, false);
+        yield* loop.advanceTo(30);
+        assert.equal((yield* loop.calls).length, 1);
+        assert.deepEqual(yield* loop.offers, ['Comparing the retry designs.']);
+        yield* loop.stop;
+      }),
+    ));
+
+  it('drops an in-flight snapshot if paused becomes true before offer', () =>
+    run(
+      Effect.gen(function* () {
+        const paused = yield* Ref.make(false);
+        const loop = yield* setup({
+          entries: [text('Reading.')],
+          paused: Ref.get(paused),
+          onStreamText: Ref.set(paused, true),
+        });
+        yield* loop.advanceTo(10);
+        assert.equal((yield* loop.calls).length, 1);
+        assert.deepEqual(yield* loop.offers, []);
+
+        // Because acceptedUpTo was not advanced, unpausing retries on the next tick.
+        yield* Ref.set(paused, false);
+        yield* loop.advanceTo(20);
+        assert.equal((yield* loop.calls).length, 2);
+        assert.deepEqual(yield* loop.offers, []);
         yield* loop.stop;
       }),
     ));

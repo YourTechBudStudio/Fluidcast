@@ -120,14 +120,19 @@ export const browserMedia = Effect.gen(function* () {
 /** How a clip ended, once it did. */
 type Ending = 'finished' | MediaError;
 
+/** What the element does for its current instruction: stay still, skip the line unheard, or play. */
+type Mode = 'held' | 'quiet' | 'open';
+
 /** One instruction's hold on the element, from loading its clip until the instruction is no longer current. */
 interface Attempt {
   /** Its source was released: a later attempt owns the element now. */
   released: boolean;
-  /** The latest hold it observed: the session's pause, or the instance not being shown. */
+  /** Whether the element must be silent, as last observed: paused, not shown, or quiet. */
   paused: boolean;
   /** Its clip could not be obtained or played. */
   failed: boolean;
+  /** Quiet skipped it: it counts as finished, and never plays under this instruction again. */
+  skipped: boolean;
 }
 
 /**
@@ -145,6 +150,9 @@ interface Attempt {
  * - `ended` reports `finished(playbackId)` for the attempt's own instruction. The Harness ignores it while paused, so
  *   the attempt keeps that evidence and reports it again when the pause is released, instead of replaying the line.
  *   A closed gate keeps it the same way.
+ * - While quiet (a worker prompt has the listener's attention), an open gate skips lines instead of playing them: each
+ *   counts as finished without sounding, so the conversation moves on without an interruption nobody made. That
+ *   includes a line whose clip failed: nobody was going to hear it. A paused or held line stays where it is.
  */
 export const makePlayer = (media: PlayerMedia, gate: PlaybackGate) =>
   Effect.gen(function* () {
@@ -154,12 +162,14 @@ export const makePlayer = (media: PlayerMedia, gate: PlaybackGate) =>
     const current = yield* Ref.make<Option.Option<PlaybackInstruction>>(Option.none());
     const attempt = yield* FiberHandle.make<void, never>();
 
-    /** Whether the element must stay still: the session is paused, or the instance is not shown. */
-    const heldBack = client.view.changes.pipe(
+    /** The element stays still while the session is paused or the instance is not shown, whether or not quiet. */
+    const modes = client.view.changes.pipe(
       Stream.map(Option.exists((view) => view.paused)),
       Stream.changes,
       Stream.zipLatest(gate.present),
       Stream.map(([paused, present]) => paused || !present),
+      Stream.zipLatest(gate.quiet),
+      Stream.map(([heldBack, quiet]): Mode => (heldBack ? 'held' : quiet ? 'quiet' : 'open')),
       Stream.changes,
     );
 
@@ -217,12 +227,19 @@ export const makePlayer = (media: PlayerMedia, gate: PlaybackGate) =>
       );
 
     /** Plays one instruction's clip for as long as it stays current, following the session's pause. */
-    const play = (instruction: PlaybackInstruction, audio: Playable) =>
+    const play = (
+      instruction: PlaybackInstruction,
+      audio: Result.Result<Playable, AudioUnavailable>,
+    ) =>
       Effect.gen(function* () {
         const actionId = instruction.action.id;
-        const mediaError: MediaError = { _tag: 'MediaError', streamed: 'url' in audio };
-        const owner: Attempt = { released: false, paused: true, failed: false };
-        yield* load(audio, owner);
+        const mediaError: MediaError = {
+          _tag: 'MediaError',
+          streamed: Result.isSuccess(audio) && 'url' in audio.success,
+        };
+        const owner: Attempt = { released: false, paused: true, failed: false, skipped: false };
+        if (Result.isSuccess(audio)) yield* load(audio.success, owner);
+        else owner.failed = true;
         const ending = yield* endingOf(mediaError);
         const running = yield* FiberHandle.make<void, never>();
 
@@ -241,6 +258,8 @@ export const makePlayer = (media: PlayerMedia, gate: PlaybackGate) =>
           if (owner.failed) return;
           // Without the listener's intent, or while not shown, nothing starts and nothing is reported.
           if (!(yield* gate.open)) return yield* settle('held');
+          // Reported again after a pause, like an ending: the Harness ignores a repeat by its ID.
+          if (owner.skipped) return yield* settle('finished');
           // An ending seen while paused (or just before Pause reached the Harness) is reported now, never replayed.
           if (Deferred.isDoneUnsafe(ending)) return yield* settle(yield* Deferred.await(ending));
           if (!(yield* media.audible)) return yield* settle('held');
@@ -277,13 +296,27 @@ export const makePlayer = (media: PlayerMedia, gate: PlaybackGate) =>
           yield* settle(yield* Deferred.await(ending));
         });
 
-        yield* heldBack.pipe(
-          Stream.runForEach((paused) =>
+        yield* modes.pipe(
+          Stream.runForEach((mode) =>
             Effect.gen(function* () {
-              owner.paused = paused;
-              if (!paused) return yield* FiberHandle.run(running, proceed);
+              owner.paused = mode !== 'open';
+              const skip = mode === 'quiet' && (yield* gate.open);
+              // A line without audio shows its failure, unless it is skipped before anyone waits for it.
+              if (Result.isFailure(audio) && owner.failed && !skip)
+                yield* SubscriptionRef.set(status, {
+                  kind: 'failed',
+                  actionId,
+                  error: audio.failure,
+                });
+              if (mode === 'open') return yield* FiberHandle.run(running, proceed);
               yield* FiberHandle.clear(running);
               element.pause();
+              if (skip) {
+                if (owner.failed) yield* SubscriptionRef.set(status, IDLE);
+                owner.failed = false;
+                owner.skipped = true;
+              }
+              if (mode === 'quiet') return yield* FiberHandle.run(running, proceed);
               const now = yield* SubscriptionRef.get(status);
               if (now.kind !== 'failed' && now.kind !== 'held')
                 yield* SubscriptionRef.set(status, { kind: 'paused', actionId });
@@ -301,16 +334,8 @@ export const makePlayer = (media: PlayerMedia, gate: PlaybackGate) =>
     ) =>
       Effect.gen(function* () {
         yield* FiberHandle.clear(attempt);
-        if (Result.isFailure(audio)) {
-          yield* SubscriptionRef.set(status, {
-            kind: 'failed',
-            actionId: instruction.action.id,
-            error: audio.failure,
-          });
-          return;
-        }
         yield* SubscriptionRef.set(status, IDLE);
-        yield* FiberHandle.run(attempt, play(instruction, audio.success));
+        yield* FiberHandle.run(attempt, play(instruction, audio));
       });
 
     yield* client.playback.changes.pipe(

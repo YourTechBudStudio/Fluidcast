@@ -34,7 +34,7 @@ export interface ClaudeWorkerOptions {
   readonly sessionId?: string;
   readonly model?: string;
   readonly effort?: EffortLevel;
-  /** Default `'auto'`. */
+  /** Default `'default'`. */
   readonly permissionMode?: PermissionMode;
   /** The worker process environment. Default `process.env`. The SDK replaces, never merges. */
   readonly environment?: Readonly<Record<string, string | undefined>>;

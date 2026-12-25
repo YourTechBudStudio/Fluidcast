@@ -8,8 +8,14 @@ import {
   forwardErrorMessage,
   forwardErrorParts,
   ForwardInput,
+  InteractionError,
   TranscriptMessageJson,
+  WorkerInteractionResponseJson,
   WorkerSummaryJson,
+  type WorkerApprovalInteraction,
+  type WorkerInteractionResponse,
+  type WorkerQuestionInteraction,
+  type WorkerSummary,
 } from './schema.ts';
 
 describe('forward error text', () => {
@@ -72,17 +78,19 @@ describe('forward input', () => {
 
 describe('Worker stream messages', () => {
   it('round-trip as JSON text', () => {
-    const summary = {
-      _tag: 'WorkerSummary' as const,
-      status: 'working' as const,
+    const summary: WorkerSummary = {
+      _tag: 'WorkerSummary',
+      status: 'working',
       sessionId: 's',
       backgroundTasks: 2,
+      activeInteraction: null,
+      waitingInteractions: 0,
     };
     assert.deepEqual(
       Schema.decodeSync(WorkerSummaryJson)(Schema.encodeSync(WorkerSummaryJson)(summary)),
       summary,
     );
-    const pending = { ...summary, sessionId: null };
+    const pending: WorkerSummary = { ...summary, sessionId: null };
     assert.deepEqual(
       Schema.decodeSync(WorkerSummaryJson)(Schema.encodeSync(WorkerSummaryJson)(pending)),
       pending,
@@ -103,6 +111,113 @@ describe('Worker stream messages', () => {
     assert.deepEqual(
       Schema.decodeSync(TranscriptMessageJson)(Schema.encodeSync(TranscriptMessageJson)(snapshot)),
       snapshot,
+    );
+  });
+
+  it('round-trip approval and question interactions and responses as JSON text', () => {
+    const approval: WorkerApprovalInteraction = {
+      kind: 'approval',
+      requestId: 'req-1',
+      toolName: 'Bash',
+      title: 'Run tests',
+      command: 'pnpm test',
+      cwd: '/repo',
+      detail: 'Runs the unit test suite.',
+      options: [
+        { id: 'allow', label: 'Allow once', kind: 'allow_once', shortcutDigit: 1 },
+        { id: 'always', label: 'Always allow', kind: 'allow_always', shortcutDigit: 2 },
+        { id: 'deny', label: 'Deny', kind: 'deny', shortcutDigit: 3 },
+      ],
+      requestedAt: 1_700_000_000_000,
+      agentName: 'Claude',
+    };
+    const withApproval: WorkerSummary = {
+      _tag: 'WorkerSummary',
+      status: 'working',
+      sessionId: 's',
+      backgroundTasks: 0,
+      activeInteraction: approval,
+      waitingInteractions: 2,
+    };
+    assert.deepEqual(
+      Schema.decodeSync(WorkerSummaryJson)(Schema.encodeSync(WorkerSummaryJson)(withApproval)),
+      withApproval,
+    );
+
+    const question: WorkerQuestionInteraction = {
+      kind: 'question',
+      requestId: 'req-2',
+      toolUseId: 'tu-1',
+      title: 'Clarify deployment',
+      questions: [
+        {
+          id: 'env',
+          tabLabel: 'Environment',
+          question: 'Which environment?',
+          multiSelect: false,
+          allowCustomAnswer: true,
+          isSecret: false,
+          options: [
+            { id: 'staging', label: 'Staging', description: 'Pre-prod', recommended: true },
+            { id: 'prod', label: 'Production', description: null, recommended: false },
+          ],
+          multiline: false,
+          allowEmpty: false,
+          placeholder: 'Pick one',
+          defaultValue: null,
+        },
+        {
+          id: 'reason',
+          tabLabel: 'Reason',
+          question: 'Why production?',
+          multiSelect: false,
+          allowCustomAnswer: true,
+          isSecret: false,
+          options: [],
+          multiline: true,
+          allowEmpty: true,
+          visibleWhen: [{ questionId: 'env', op: 'eq', value: 'prod' }],
+        },
+      ],
+      requestedAt: 1_700_000_001_000,
+    };
+    const withQuestion: WorkerSummary = {
+      _tag: 'WorkerSummary',
+      status: 'working',
+      sessionId: 's',
+      backgroundTasks: 1,
+      activeInteraction: question,
+      waitingInteractions: 0,
+    };
+    assert.deepEqual(
+      Schema.decodeSync(WorkerSummaryJson)(Schema.encodeSync(WorkerSummaryJson)(withQuestion)),
+      withQuestion,
+    );
+
+    const approvalResponse: WorkerInteractionResponse = { kind: 'approval', optionId: 'allow' };
+    assert.deepEqual(
+      Schema.decodeSync(WorkerInteractionResponseJson)(
+        Schema.encodeSync(WorkerInteractionResponseJson)(approvalResponse),
+      ),
+      approvalResponse,
+    );
+
+    const questionResponse: WorkerInteractionResponse = {
+      kind: 'question',
+      cancelled: false,
+      answers: { env: ['staging'], reason: [] },
+    };
+    assert.deepEqual(
+      Schema.decodeSync(WorkerInteractionResponseJson)(
+        Schema.encodeSync(WorkerInteractionResponseJson)(questionResponse),
+      ),
+      questionResponse,
+    );
+
+    const error = new InteractionError({ reason: 'StaleRequest', message: 'Already resolved.' });
+    assert.deepEqual(
+      Schema.decodeSync(InteractionError)(Schema.encodeSync(InteractionError)(error)),
+      error,
     );
   });
 });

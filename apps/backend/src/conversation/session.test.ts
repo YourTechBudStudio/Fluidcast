@@ -343,11 +343,11 @@ describe('claudeWorkerOptions', () => {
   const base = {
     cwd: worker.cwd,
     executable: worker.claudeExecutable,
-    permissionMode: 'auto',
+    permissionMode: 'default',
     environment: worker.environment,
   };
 
-  it('gives a new session the installed claude and the workers model and effort, in auto permission mode', () => {
+  it('gives a new session the installed claude and the workers model and effort, in default permission mode', () => {
     assert.deepEqual(claudeWorkerOptions(configured), { ...base, model: 'opus', effort: 'high' });
     assert.deepEqual(claudeWorkerOptions(worker), base);
   });
