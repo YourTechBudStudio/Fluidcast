@@ -10,6 +10,7 @@ import { type Connection, openAiClientLayer } from '../providers.ts';
 export interface SpeechConfig {
   readonly model: string;
   readonly format: AudioFormat;
+  readonly speed?: number;
   readonly connection: Connection;
 }
 
@@ -17,6 +18,7 @@ export interface SpeechConfig {
 export const synthesizerLayer = (
   config: SpeechConfig,
 ): Layer.Layer<SpeechSynthesizer, never, HttpClient.HttpClient> =>
-  OpenAiSpeech.layer({ model: config.model }).pipe(
-    Layer.provide(openAiClientLayer(config.connection)),
-  );
+  OpenAiSpeech.layer({
+    model: config.model,
+    ...(config.speed === undefined ? {} : { speed: config.speed }),
+  }).pipe(Layer.provide(openAiClientLayer(config.connection)));
