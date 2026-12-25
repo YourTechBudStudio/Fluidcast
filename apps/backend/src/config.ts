@@ -433,6 +433,7 @@ const resolve = (
       speech: {
         model: file.tts.model,
         format: file.tts.format ?? 'opus',
+        ...(file.tts.speed === undefined ? {} : { speed: file.tts.speed }),
         connection: ttsConnection,
       },
     };

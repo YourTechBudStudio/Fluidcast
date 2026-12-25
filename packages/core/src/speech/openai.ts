@@ -8,6 +8,8 @@ import { SpeechError, SpeechSynthesizer } from './synthesizer.ts';
 export interface OpenAiSpeechOptions {
   /** The TTS model, e.g. `gpt-4o-mini-tts`. */
   readonly model: string;
+  /** Speaking speed multiplier (> 0). Absent leaves the provider's default (1.0 on OpenAI). */
+  readonly speed?: number;
 }
 
 /**
@@ -36,6 +38,7 @@ export const layer = (
                 // Raw audio bytes as they are synthesized. Some compatible servers otherwise
                 // return the whole clip only once synthesis finishes.
                 stream_format: 'audio',
+                ...(options.speed === undefined ? {} : { speed: options.speed }),
                 ...(request.voice.instructions === undefined
                   ? {}
                   : { instructions: request.voice.instructions }),

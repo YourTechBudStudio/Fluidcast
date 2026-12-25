@@ -615,4 +615,20 @@ preset: { voice: { name: alloy } }
       PATH: '/usr/bin',
     });
   });
+
+  it('reads an optional tts.speed and rejects non-positive or non-finite values', async () => {
+    assert.equal((await loaded(validYaml, keys)).speech.speed, undefined);
+    const fast = validYaml.replace(
+      'tts: { model: t, provider: { type: openai } }',
+      'tts: { model: t, speed: 1.25, provider: { type: openai } }',
+    );
+    assert.equal((await loaded(fast, keys)).speech.speed, 1.25);
+    for (const bad of ['0', '-0.5', '.inf', '.nan']) {
+      const invalid = validYaml.replace(
+        'tts: { model: t, provider: { type: openai } }',
+        `tts: { model: t, speed: ${bad}, provider: { type: openai } }`,
+      );
+      assert.match(await failure(invalid, keys), /speed/);
+    }
+  });
 });

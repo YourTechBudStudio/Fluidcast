@@ -22,7 +22,10 @@ const jsonBody = (request: HttpClientRequest.HttpClientRequest): unknown =>
   JSON.parse(new TextDecoder().decode((request.body as HttpBody.Uint8Array).body));
 
 /** Synthesizes one line through `OpenAiSpeech.layer` over a client the test authenticates. */
-const run = (http: ReturnType<typeof fakeHttp>) =>
+const run = (
+  http: ReturnType<typeof fakeHttp>,
+  options: OpenAiSpeech.OpenAiSpeechOptions = { model: 'tts-model' },
+) =>
   Effect.runPromise(
     synthesize({
       text: 'Hello.',
@@ -33,7 +36,7 @@ const run = (http: ReturnType<typeof fakeHttp>) =>
       Effect.map((chunks) => Buffer.concat(chunks).toString('utf8')),
       Effect.result,
       Effect.provide(
-        OpenAiSpeech.layer({ model: 'tts-model' }).pipe(
+        OpenAiSpeech.layer(options).pipe(
           Layer.provide(
             OpenAiClient.layer({
               apiKey: Redacted.make('test-key'),
@@ -65,6 +68,21 @@ describe('OpenAiSpeech.layer', () => {
       voice: 'alloy',
       response_format: 'mp3',
       stream_format: 'audio',
+      instructions: 'Calm.',
+    });
+  });
+
+  it('forwards speed when configured', async () => {
+    const http = fakeHttp(() => new Response('audio-bytes', { status: 200 }));
+    const result = await run(http, { model: 'tts-model', speed: 1.25 });
+    assert.equal(result._tag, 'Success');
+    assert.deepEqual(jsonBody(http.requests[0]!), {
+      model: 'tts-model',
+      input: 'Hello.',
+      voice: 'alloy',
+      response_format: 'mp3',
+      stream_format: 'audio',
+      speed: 1.25,
       instructions: 'Calm.',
     });
   });
