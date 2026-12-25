@@ -12,7 +12,11 @@ const ROLL = {
 const FADE = { initial: { opacity: 0 }, animate: { opacity: 1 }, exit: { opacity: 0 } };
 
 const rollKey = (activity: WorkerActivity) =>
-  activity.kind === 'entry' ? activity.key : `background-${activity.count}`;
+  activity.kind === 'entry'
+    ? activity.key
+    : activity.kind === 'prompt'
+      ? `prompt-${activity.interaction.requestId}`
+      : `background-${activity.count}`;
 
 /**
  * The worker's line, in the status line's slot while the worker has activity to show: the main agent's latest event

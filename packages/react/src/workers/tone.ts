@@ -5,7 +5,7 @@ export const TOOL_TONES = ['blue', 'cyan', 'amber', 'pink', 'yellow', 'teal', 's
 
 export type ToolTone = (typeof TOOL_TONES)[number];
 
-/** An activity's colour: `violet` for thinking, a tool's own tone, `fg-muted` for writing, status and background. */
+/** An activity's colour: `cyan` for a prompt, `violet` for thinking, a tool's own tone, `fg-muted` for writing, status and background. */
 export type ActivityTone = 'violet' | 'fg-muted' | ToolTone;
 
 /** The glow's colours: an activity's, or how the worker finished. */
@@ -24,6 +24,7 @@ const fnv1a = (text: string): number => {
 export const toolTone = (name: string): ToolTone => TOOL_TONES[fnv1a(name) % TOOL_TONES.length]!;
 
 export const activityTone = (activity: WorkerActivity): ActivityTone => {
+  if (activity.kind === 'prompt') return 'cyan';
   if (activity.kind === 'background') return 'fg-muted';
   switch (activity.entry._tag) {
     case 'thinking':

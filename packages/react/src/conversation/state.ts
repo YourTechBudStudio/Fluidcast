@@ -115,6 +115,16 @@ const accepted = (
 const sendMessageAtom = clientRuntime.fn((text: string, get) =>
   accepted(get, (client) => client.sendMessage(text)),
 );
+const redirectAtom = clientRuntime.fn((text: string, get) =>
+  accepted(get, (client) => {
+    if (get(conversationAtom).controls.send) return client.sendMessage(text);
+    // A rejected interrupt means the turn ended meanwhile: the message is what decides.
+    return client.interrupt().pipe(
+      Effect.catchTag('CommandRejected', () => Effect.void),
+      Effect.andThen(client.sendMessage(text)),
+    );
+  }),
+);
 const interruptAtom = clientRuntime.fn((_: void, get) =>
   accepted(get, (client) => client.interrupt()),
 );
@@ -158,6 +168,7 @@ const playAtom = clientRuntime.fn((_: void, get) => accepted(get, (client) => cl
 export function useConversationCommands(): ConversationCommands {
   const { authorize } = usePlaybackGate();
   const sendMessage = useAtomSet(sendMessageAtom, { mode: 'promise' });
+  const redirect = useAtomSet(redirectAtom, { mode: 'promise' });
   const interrupt = useAtomSet(interruptAtom, { mode: 'promise' });
   const retryGeneration = useAtomSet(retryGenerationAtom, { mode: 'promise' });
   const answerAsk = useAtomSet(answerAskAtom, { mode: 'promise' });
@@ -170,6 +181,10 @@ export function useConversationCommands(): ConversationCommands {
       sendMessage: (text) => {
         authorize();
         return sendMessage(text);
+      },
+      redirect: (text) => {
+        authorize();
+        return redirect(text);
       },
       interrupt: () => interrupt(),
       retryGeneration: () => {
@@ -194,7 +209,18 @@ export function useConversationCommands(): ConversationCommands {
         return play();
       },
     }),
-    [authorize, sendMessage, interrupt, retryGeneration, answerAsk, back, next, pause, play],
+    [
+      authorize,
+      sendMessage,
+      redirect,
+      interrupt,
+      retryGeneration,
+      answerAsk,
+      back,
+      next,
+      pause,
+      play,
+    ],
   );
 }
 

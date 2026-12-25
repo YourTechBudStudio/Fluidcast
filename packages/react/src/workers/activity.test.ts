@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type {
   TranscriptEntry,
+  WorkerInteraction,
   WorkerStatus,
   WorkerSummary,
 } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
@@ -110,6 +111,56 @@ describe('workerActivity', () => {
     expect(
       workerActivity(worker(), feed<ReadonlyArray<TranscriptEntry>>(undefined, 'connecting')),
     ).toBeNull();
+  });
+});
+
+describe('a worker prompt', () => {
+  const approval: WorkerInteraction = {
+    kind: 'approval',
+    requestId: 'r',
+    toolName: 'Bash',
+    title: 'Run a command',
+    command: 'pnpm   test',
+    cwd: null,
+    detail: null,
+    options: [],
+    requestedAt: 1,
+  };
+  const question: WorkerInteraction = {
+    kind: 'question',
+    requestId: 'q',
+    title: 'Scope',
+    questions: [],
+    requestedAt: 1,
+  };
+  const waiting = (activeInteraction: WorkerInteraction, status: WorkerStatus = 'working') => {
+    const { data } = worker(status);
+    return feed<WorkerSummary>({ ...data!, activeInteraction });
+  };
+
+  it('comes before anything the transcript shows, whatever the status or the transcript feed', () => {
+    const shown = { kind: 'prompt', interaction: approval };
+    expect(activity([prompt, call('a')], waiting(approval))).toEqual(shown);
+    expect(activity([], waiting(approval, 'idle'))).toEqual(shown);
+    expect(workerActivity(waiting(approval), feed([], 'reconnecting'))).toEqual(shown);
+  });
+
+  it('is not claimed over a dropped status feed', () => {
+    expect(
+      workerActivity({ ...waiting(approval), connection: 'reconnecting' }, feed([])),
+    ).toBeNull();
+  });
+
+  it('says what it waits for, in cyan', () => {
+    expect(activityLine({ kind: 'prompt', interaction: approval })).toEqual({
+      label: 'Needs approval',
+      detail: 'pnpm test',
+      thinking: false,
+    });
+    expect(activityLine({ kind: 'prompt', interaction: question }).label).toBe(
+      'Waiting for answer',
+    );
+    expect(activityTone({ kind: 'prompt', interaction: approval })).toBe('cyan');
   });
 });
 

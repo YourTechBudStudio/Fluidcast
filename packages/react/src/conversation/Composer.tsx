@@ -26,6 +26,8 @@ export interface ComposerProps {
   readonly skills: ReadonlyArray<Skill>;
   /** Where the suggestions render, above the dock; `null` until it mounts. */
   readonly menuSlot: HTMLElement | null;
+  /** What else sending does now, shown while there is something to send. */
+  readonly sendHint?: string | null;
 }
 
 type Action = { readonly id: string; readonly el: ReactNode; readonly label: string };
@@ -46,6 +48,7 @@ export function Composer({
   onRetryClip,
   skills,
   menuSlot,
+  sendHint = null,
 }: ComposerProps) {
   const [text, setText] = useState('');
   const [selection, setSelection] = useState({ start: 0, end: 0 });
@@ -57,8 +60,11 @@ export function Composer({
   const mirror = useRef<HTMLDivElement>(null);
   const caretAfterRender = useRef<number | null>(null);
   const listboxId = useDomId('fc-skills');
+  const hintId = useDomId('fc-send-hint');
   const typed = text.trim().length > 0;
-  const editable = mode === 'compose' || mode === 'retry';
+  const editable =
+    mode === 'compose' || mode === 'redirect' || mode === 'redirectClip' || mode === 'retry';
+  const hint = editable && typed ? sendHint : null;
 
   const query = editable && focused ? menuQuery(text, selection) : undefined;
   const matches = query === undefined || skills.length === 0 ? [] : matchSkills(skills, query);
@@ -177,48 +183,41 @@ export function Composer({
       </Button>
     ),
   };
-  const actions: Action[] =
-    mode === 'compose'
-      ? [sendButton]
-      : mode === 'busy'
-        ? [interrupt]
-        : mode === 'retry'
-          ? [
-              {
-                id: 'retry',
-                label: 'Retry',
-                el: (
-                  <Button
-                    key="retry"
-                    tone={typed ? 'quiet' : 'danger'}
-                    icon={<RotateCcw {...icon} />}
-                    onClick={onRetry}
-                  >
-                    Retry
-                  </Button>
-                ),
-              },
-              ...(typed ? [sendButton] : []),
-            ]
-          : mode === 'retryClip'
-            ? [
-                {
-                  id: 'retry-clip',
-                  label: 'Retry clip',
-                  el: (
-                    <Button
-                      key="retry-clip"
-                      tone="danger"
-                      icon={<RotateCcw {...icon} />}
-                      onClick={onRetryClip}
-                    >
-                      Retry clip
-                    </Button>
-                  ),
-                },
-                interrupt,
-              ]
-            : [];
+  const retryButton: Action = {
+    id: 'retry',
+    label: 'Retry',
+    el: (
+      <Button
+        key="retry"
+        tone={typed ? 'quiet' : 'danger'}
+        icon={<RotateCcw {...icon} />}
+        onClick={onRetry}
+      >
+        Retry
+      </Button>
+    ),
+  };
+  const retryClipButton: Action = {
+    id: 'retry-clip',
+    label: 'Retry clip',
+    el: (
+      <Button key="retry-clip" tone="danger" icon={<RotateCcw {...icon} />} onClick={onRetryClip}>
+        Retry clip
+      </Button>
+    ),
+  };
+  const sendWhenTyped = typed ? [sendButton] : [];
+  const actionsByMode: Record<ComposerMode, readonly Action[]> = {
+    compose: [sendButton],
+    busy: [interrupt],
+    redirect: [interrupt, ...sendWhenTyped],
+    retry: [retryButton, ...sendWhenTyped],
+    retryClip: [retryClipButton, interrupt],
+    // Sending interrupts anyway, so Send takes Interrupt's place: three buttons do not fit a narrow player.
+    redirectClip: [retryClipButton, typed ? sendButton : interrupt],
+    offline: [],
+  };
+  const actions = actionsByMode[mode];
 
   const announcement = actions.length
     ? `${actions.map((a) => a.label).join(' and ')} available`
@@ -226,6 +225,11 @@ export function Composer({
 
   return (
     <form onSubmit={(event) => event.preventDefault()}>
+      {hint !== null && (
+        <p id={hintId} className="px-4.5 pt-2 text-[13px] leading-5 text-amber compact:px-3.5">
+          {hint}
+        </p>
+      )}
       <div className="flex flex-wrap items-end gap-2 py-2 pr-2 pl-4.5 compact:pl-3.5">
         <div className="relative flex min-w-0 flex-1">
           {coloured > 0 && (
@@ -266,6 +270,7 @@ export function Composer({
             role="combobox"
             aria-autocomplete="list"
             aria-expanded={open}
+            aria-describedby={hint === null ? undefined : hintId}
             aria-controls={open ? listboxId : undefined}
             aria-activedescendant={open ? optionId(highlight) : undefined}
             className={`relative max-h-30 min-h-11 w-full min-w-0 resize-none bg-transparent py-[11px] text-base leading-[22px] outline-none placeholder:text-fg-subtle aria-disabled:cursor-not-allowed aria-disabled:text-fg-subtle ${coloured > 0 ? 'text-transparent caret-fg' : 'text-fg'}`}

@@ -37,7 +37,7 @@ export {
   type Rgb,
   type Tone,
 } from './tokens';
-export { typingTarget } from './typingTarget';
+export { inKeyScope, KEY_SCOPE, typingTarget } from './typingTarget';
 export { useMeasuredHeight } from './useMeasuredHeight';
 export { useDomId } from './useDomId';
 export { useElementWidth } from './useElementWidth';

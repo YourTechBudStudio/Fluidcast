@@ -6,6 +6,7 @@ import {
   type ConversationView,
   type PlaybackInstruction,
   type Playable,
+  TransportError,
 } from '@yourtechbudstudio/fluidcast-client';
 import type { ActionId } from '@yourtechbudstudio/fluidcast-core/actions';
 import type { PlaybackId } from '@yourtechbudstudio/fluidcast-harness/protocol';
@@ -63,7 +64,9 @@ const setup = (
     const fake = fakeMedia(options);
     const { element, revoked, unlocks, setAudible } = fake;
     const media = options.audibility ? { ...fake.media, audible: options.audibility } : fake.media;
-    const { gate, flags, deliver } = yield* fakeGate({ authorized: options.authorized ?? true });
+    const { gate, flags, deliver, setQuiet } = yield* fakeGate({
+      authorized: options.authorized ?? true,
+    });
     const view = yield* SubscriptionRef.make(Option.some(viewOf(options.paused ?? false)));
     const playback = yield* SubscriptionRef.make<Option.Option<PlaybackInstruction>>(Option.none());
     const finished: PlaybackId[] = [];
@@ -111,6 +114,7 @@ const setup = (
       clear: Effect.andThen(SubscriptionRef.set(playback, Option.none()), settle),
       pause: (paused: boolean) =>
         Effect.andThen(SubscriptionRef.set(view, Option.some(viewOf(paused))), settle),
+      quiet: (value: boolean) => Effect.andThen(setQuiet(value), settle),
       /** The listener's intent, written as the command hooks do. */
       authorize: () => void (flags.authorized = true),
       /** Closes the gate the way a hide (`revoke`) or an unmount does, before the stream delivers it. */
@@ -473,6 +477,94 @@ describe('player gate', () => {
         yield* t.show;
         expect(kindOf(yield* t.status)).toBe('held');
         expect(t.finished).toEqual([]);
+        expect(t.element.plays).toBe(1);
+      }),
+    ));
+});
+
+describe('while quiet', () => {
+  it('stops the playing line and skips every later one unheard', () =>
+    run(
+      Effect.gen(function* () {
+        const t = yield* setup();
+        yield* t.play(instruction('a'));
+        expect(t.element.plays).toBe(1);
+        yield* t.quiet(true);
+        expect(t.element.pauses).toBeGreaterThan(0);
+        expect(t.finished).toEqual(['p-a']);
+        yield* t.play(instruction('b'));
+        yield* t.play(instruction('c'));
+        expect(t.finished).toEqual(['p-a', 'p-b', 'p-c']);
+        expect(t.element.plays).toBe(1);
+
+        yield* t.quiet(false);
+        yield* t.play(instruction('d'));
+        expect(t.element.plays).toBe(2);
+        // The last skipped line may be reported again, which its ID makes harmless; the new one plays.
+        expect(t.finished).not.toContain('p-d');
+      }),
+    ));
+
+  it('silences a clip whose start arrives late', () =>
+    run(
+      Effect.gen(function* () {
+        const t = yield* setup();
+        t.element.mode = 'manual';
+        yield* t.play(instruction('a'));
+        yield* t.quiet(true);
+        const pauses = t.element.pauses;
+        t.element.settlePlay('resolve');
+        yield* t.settle;
+        expect(t.element.pauses).toBe(pauses + 1);
+        expect(t.finished).toEqual(['p-a']);
+      }),
+    ));
+
+  it('leaves a paused line in place, and plays it if quiet ended before Play', () =>
+    run(
+      Effect.gen(function* () {
+        const t = yield* setup();
+        yield* t.play(instruction('a'));
+        yield* t.pause(true);
+        yield* t.quiet(true);
+        expect(t.finished).toEqual([]);
+        yield* t.quiet(false);
+        yield* t.pause(false);
+        expect(t.element.plays).toBe(2);
+        expect(t.finished).toEqual([]);
+      }),
+    ));
+
+  it('never opens the gate: a line nobody asked to hear stays held', () =>
+    run(
+      Effect.gen(function* () {
+        const t = yield* setup({ authorized: false });
+        yield* t.quiet(true);
+        yield* t.play(instruction('a'));
+        expect(kindOf(yield* t.status)).toBe('held');
+        expect(t.finished).toEqual([]);
+      }),
+    ));
+
+  it('skips a line without audio, and one that failed before quiet', () =>
+    run(
+      Effect.gen(function* () {
+        const t = yield* setup();
+        yield* t.play(instruction('a'));
+        t.element.fail();
+        yield* t.settle;
+        expect(kindOf(yield* t.status)).toBe('failed');
+        yield* t.quiet(true);
+        expect(t.finished).toEqual(['p-a']);
+        expect(kindOf(yield* t.status)).toBe('idle');
+
+        const lost = Result.fail(new TransportError({ reason: 'Unreachable' }));
+        yield* t.play(instruction('b', 'p-b', lost));
+        expect(t.finished).toEqual(['p-a', 'p-b']);
+        expect(kindOf(yield* t.status)).toBe('idle');
+        yield* t.quiet(false);
+        yield* t.play(instruction('c', 'p-c', lost));
+        expect(kindOf(yield* t.status)).toBe('failed');
         expect(t.element.plays).toBe(1);
       }),
     ));
