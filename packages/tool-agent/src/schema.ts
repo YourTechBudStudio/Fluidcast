@@ -73,16 +73,127 @@ export const forwardErrorParts = (
 export const WorkerStatus = Schema.Literals(['idle', 'working', 'failed']);
 export type WorkerStatus = typeof WorkerStatus.Type;
 
+/** One option on a worker tool-permission approval prompt. */
+export const ApprovalOption = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  kind: Schema.Literals(['allow_once', 'allow_always', 'deny']),
+  shortcutDigit: Schema.Literals([1, 2, 3]),
+});
+export type ApprovalOption = typeof ApprovalOption.Type;
+
+/** One selectable option on a worker structured question. */
+export const QuestionOption = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  recommended: Schema.Boolean,
+});
+export type QuestionOption = typeof QuestionOption.Type;
+
+/** Conditional visibility rule referencing an earlier question's answer. */
+export const QuestionVisibilityCondition = Schema.Struct({
+  questionId: Schema.String,
+  op: Schema.Literals(['eq', 'neq']),
+  value: Schema.String,
+});
+export type QuestionVisibilityCondition = typeof QuestionVisibilityCondition.Type;
+
+/** One question item inside a worker question prompt. */
+export const QuestionItem = Schema.Struct({
+  id: Schema.String,
+  tabLabel: Schema.String,
+  question: Schema.String,
+  multiSelect: Schema.Boolean,
+  allowCustomAnswer: Schema.Boolean,
+  isSecret: Schema.Boolean,
+  options: Schema.Array(QuestionOption),
+  /** Renders a multiline `<textarea>` when `options` is empty. */
+  multiline: Schema.optional(Schema.Boolean),
+  /** Marks a question optional/empty-capable: satisfies submit when untouched, and on 0-option fields preserves an explicit `[""]`. */
+  allowEmpty: Schema.optional(Schema.Boolean),
+  /** Optional input placeholder overriding the generic free-text placeholder. */
+  placeholder: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Optional prefilled value for 0-option free-text inputs. */
+  defaultValue: Schema.optional(Schema.NullOr(Schema.String)),
+  /**
+   * Shows the question only while every condition holds against earlier answers (AND). Absent means
+   * always visible. `value` uses the referenced question's answer encoding: option ID
+   * (single-select), `'true'`/`'false'` (yes/no), or `String(n)` (numbers); for a multi-select
+   * reference, `eq` holds only when the selection is exactly `[value]`.
+   */
+  visibleWhen: Schema.optional(Schema.Array(QuestionVisibilityCondition)),
+});
+export type QuestionItem = typeof QuestionItem.Type;
+
+/** A worker prompt asking the listener to approve or deny a tool call. */
+export const WorkerApprovalInteraction = Schema.Struct({
+  kind: Schema.Literal('approval'),
+  requestId: Schema.String,
+  toolName: Schema.String,
+  title: Schema.String,
+  command: Schema.NullOr(Schema.String),
+  cwd: Schema.NullOr(Schema.String),
+  detail: Schema.NullOr(Schema.String),
+  options: Schema.Array(ApprovalOption),
+  requestedAt: Schema.Number,
+  agentName: Schema.optional(Schema.String),
+});
+export type WorkerApprovalInteraction = typeof WorkerApprovalInteraction.Type;
+
+/** A worker prompt asking the listener structured questions. */
+export const WorkerQuestionInteraction = Schema.Struct({
+  kind: Schema.Literal('question'),
+  requestId: Schema.String,
+  toolUseId: Schema.optional(Schema.NullOr(Schema.String)),
+  title: Schema.String,
+  questions: Schema.Array(QuestionItem),
+  requestedAt: Schema.Number,
+});
+export type WorkerQuestionInteraction = typeof WorkerQuestionInteraction.Type;
+
+/** An active prompt from the worker awaiting listener action (`approval` or `question`). */
+export const WorkerInteraction = Schema.Union([
+  WorkerApprovalInteraction,
+  WorkerQuestionInteraction,
+]);
+export type WorkerInteraction = typeof WorkerInteraction.Type;
+
 /**
- * The worker as the Worker view shows it, sent whenever its status, session ID or background-task
- * count changes. `sessionId` is the agent's, `null` until a new worker's agent reports it.
- * `backgroundTasks` is how many of the worker's background tasks (agents or shell commands) are
- * live; `0` for a worker type that reports none.
+ * The listener's response to an active `WorkerInteraction`. For `question` responses, `answers` is
+ * keyed by `QuestionItem.id`, and each array holds selected option IDs and/or custom answer text.
+ */
+export const WorkerInteractionResponse = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal('approval'),
+    optionId: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal('question'),
+    cancelled: Schema.Boolean,
+    answers: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+  }),
+]);
+export type WorkerInteractionResponse = typeof WorkerInteractionResponse.Type;
+
+/** Expected failure when answering a worker interaction prompt. */
+export class InteractionError extends Schema.TaggedError<InteractionError>()('InteractionError', {
+  reason: Schema.Literals(['Unsupported', 'StaleRequest', 'InvalidResponse']),
+  message: Schema.optionalKey(Schema.String),
+}) {}
+
+/**
+ * The worker as the Worker view shows it, sent whenever its status, session ID, background-task
+ * count, active interaction, or waiting-interaction count changes. `sessionId` is the agent's,
+ * `null` until a new worker's agent reports it. `backgroundTasks` is how many of the worker's
+ * background tasks (agents or shell commands) are live; `0` for a worker type that reports none.
  */
 export const WorkerSummary = Schema.TaggedStruct('WorkerSummary', {
   status: WorkerStatus,
   sessionId: Schema.NullOr(Schema.String),
   backgroundTasks: Schema.Number,
+  activeInteraction: Schema.NullOr(WorkerInteraction),
+  waitingInteractions: Schema.Number,
 });
 export type WorkerSummary = typeof WorkerSummary.Type;
 
@@ -188,3 +299,4 @@ export type TranscriptMessage = typeof TranscriptMessage.Type;
 /** The Worker stream messages as JSON text, for any transport that carries them (the reference apps use SSE). */
 export const WorkerSummaryJson = Schema.fromJsonString(WorkerSummary);
 export const TranscriptMessageJson = Schema.fromJsonString(TranscriptMessage);
+export const WorkerInteractionResponseJson = Schema.fromJsonString(WorkerInteractionResponse);

@@ -362,7 +362,13 @@ const ORDINARY = new Set([
 ]);
 
 describe('the worker strip', () => {
-  const working = { status: 'working', sessionId: 'w1', backgroundTasks: 0 } as const;
+  const working = {
+    status: 'working',
+    sessionId: 'w1',
+    backgroundTasks: 0,
+    activeInteraction: null,
+    waitingInteractions: 0,
+  } as const;
   const prompt = {
     _tag: 'prompt',
     parentToolUseId: null,

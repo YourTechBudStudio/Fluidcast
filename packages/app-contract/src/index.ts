@@ -17,7 +17,12 @@ import {
   SubscriptionMessage,
   ToolCommandRejected,
 } from '@yourtechbudstudio/fluidcast-harness/protocol';
-import { Skill, SkillsUnavailable } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
+import {
+  InteractionError,
+  Skill,
+  SkillsUnavailable,
+  WorkerInteractionResponse,
+} from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
 /** Route paths. Every per-session route names the backend session it addresses. */
 export const routes = {
@@ -37,6 +42,8 @@ export const routes = {
   workerTranscript: '/api/session/:sessionId/worker/transcript',
   /** `GET`: the skills the worker can be sent as `/name`, as JSON. */
   workerSkills: '/api/session/:sessionId/worker/skills',
+  /** `POST`: one `WorkerInteractionResponse` as a JSON body, answering an active worker prompt. */
+  workerInteraction: '/api/session/:sessionId/worker/interactions/:requestId',
 } as const;
 
 /** The per-session paths for one backend session, each segment URI-encoded. */
@@ -50,6 +57,8 @@ export const sessionPaths = (sessionId: string) => {
     worker: `${base}/worker`,
     workerTranscript: `${base}/worker/transcript`,
     workerSkills: `${base}/worker/skills`,
+    workerInteraction: (requestId: string) =>
+      `${base}/worker/interactions/${encodeURIComponent(requestId)}`,
   };
 };
 
@@ -175,3 +184,24 @@ export const SkillsJson = Schema.fromJsonString(Schema.Array(Skill));
 
 export const SkillsFailure = Schema.Union([SkillsUnavailable, NoSession]);
 export type SkillsFailure = typeof SkillsFailure.Type;
+
+// POST /api/session/:sessionId/worker/interactions/:requestId
+
+/** The request body: one `WorkerInteractionResponse`, as JSON. */
+export const WorkerInteractionBody = WorkerInteractionResponse;
+
+/**
+ * Responses:
+ * - `204`: resolved (accepted by the worker);
+ * - `400`: `InvalidRequest` as JSON, when the body is not a valid `WorkerInteractionResponse`;
+ * - `409`: `InteractionError` as JSON, when the worker does not support prompts or the request or
+ *   response is stale or invalid;
+ * - `404`: `NoSession` as JSON, when the session is not the live one.
+ *
+ * A `ToolFault` while answering is not part of `WorkerInteractionFailure`: the worker stream
+ * transitions to `failed` and the route reports a server error (`500`).
+ */
+export const workerInteractionStatus = { resolved: 204, invalid: 400, rejected: 409 } as const;
+
+export const WorkerInteractionFailure = Schema.Union([InteractionError, InvalidRequest, NoSession]);
+export type WorkerInteractionFailure = typeof WorkerInteractionFailure.Type;

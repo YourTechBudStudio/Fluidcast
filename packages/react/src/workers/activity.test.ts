@@ -50,7 +50,14 @@ const feed = <A>(data: A | undefined, connection: WorkersConnection = 'live'): W
   connection,
 });
 const worker = (status: WorkerStatus = 'working', backgroundTasks = 0) =>
-  feed<WorkerSummary>({ _tag: 'WorkerSummary', status, sessionId: 's', backgroundTasks });
+  feed<WorkerSummary>({
+    _tag: 'WorkerSummary',
+    status,
+    sessionId: 's',
+    backgroundTasks,
+    activeInteraction: null,
+    waitingInteractions: 0,
+  });
 const activity = (entries: ReadonlyArray<TranscriptEntry>, summary = worker()) =>
   workerActivity(summary, feed(entries));
 

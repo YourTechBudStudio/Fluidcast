@@ -40,8 +40,7 @@ const rules = `Respond to the user's latest words. They are the user's own, and 
 
 - You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.
 - The voice adds nothing of its own. When the user asks to slow down, repeat or re-explain something, do it in your response.
-- If anything said or shown to the user misrepresents your work, correct it in your response.
-- Do not use the AskUserQuestion tool.`;
+- If anything said or shown to the user misrepresents your work, correct it in your response.`;
 
 const diagram =
   'sequenceDiagram\n  Client->>Backend: request\n  Backend-->>Client: 503, retry later';
@@ -119,6 +118,7 @@ ${rules}`,
         '<conversation_so_far>\n(Nothing new was said.)\n</conversation_so_far>',
       ),
     );
+    assert.ok(!handoffFor(first, undefined).rendered.includes('AskUserQuestion'));
   });
 });
 
@@ -464,8 +464,7 @@ describe('parseModifier', () => {
 });
 
 const standing = `Rules:
-- You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.
-- Do not use the AskUserQuestion tool.`;
+- You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.`;
 
 const question = (
   input: Extract<ConversationEntry, { kind: 'question' }>['input'],
@@ -526,11 +525,13 @@ Question: Which sections?
 Answer: Tabs; One page`;
 
 describe('renderSkillHandoff', () => {
-  it('renders words, then answered questions only, then the two standing instructions', () => {
+  it('renders words, then answered questions only, then the standing instruction without banning AskUserQuestion', () => {
+    const rendered = renderSkillHandoff('make three mockups of the settings page', window);
     assert.equal(
-      renderSkillHandoff('make three mockups of the settings page', window),
+      rendered,
       `make three mockups of the settings page\n\n---\n${answers}\n\n${standing}`,
     );
+    assert.ok(!rendered.includes('AskUserQuestion'));
   });
 
   it('renders words without answers', () => {

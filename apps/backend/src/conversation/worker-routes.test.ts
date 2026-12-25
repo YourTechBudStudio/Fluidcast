@@ -41,6 +41,8 @@ const idle: WorkerSummary = {
   status: 'idle',
   sessionId: 'session-1',
   backgroundTasks: 0,
+  activeInteraction: null,
+  waitingInteractions: 0,
 };
 const working: WorkerSummary = { ...idle, status: 'working' };
 
