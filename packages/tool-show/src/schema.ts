@@ -12,11 +12,9 @@ export type ShowFormat = typeof ShowFormat.Type;
 
 /** What the model writes: material to put on the side panel, replacing whatever was shown before. */
 export const ShowInput = Schema.Struct({
-  title: Schema.optionalKey(
-    Schema.String.annotate({
-      description: 'Heading above the content and on its transcript card.',
-    }),
-  ),
+  title: Schema.String.annotate({
+    description: 'Heading above the content and on its transcript card.',
+  }),
   format: ShowFormat.annotate({
     description:
       '`markdown` for text and lists, `mermaid` for any diagram, `html` only for layouts Markdown cannot express.',

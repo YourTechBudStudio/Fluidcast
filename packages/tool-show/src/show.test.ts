@@ -9,7 +9,7 @@ import { ToolError } from '@yourtechbudstudio/fluidcast-harness';
 
 import { showTool, type ShowCommand } from './index.ts';
 
-const input = { format: 'markdown', content: '# Hi' } as const;
+const input = { title: 'Greeting', format: 'markdown', content: '# Hi' } as const;
 
 const runWith = (command: ShowCommand) =>
   Effect.runPromiseExit(
@@ -72,7 +72,7 @@ describe('showTool', () => {
           'type Show = {',
           '  type: "show";',
           '  /** Heading above the content and on its transcript card. */',
-          '  title?: string;',
+          '  title: string;',
           '  /** `markdown` for text and lists, `mermaid` for any diagram, `html` only for layouts Markdown cannot express. */',
           '  format: "markdown" | "mermaid" | "html";',
           '  /** The complete content in that format. It replaces whatever was shown before. */',

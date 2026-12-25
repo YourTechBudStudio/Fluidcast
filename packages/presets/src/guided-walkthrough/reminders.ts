@@ -3,12 +3,13 @@ import { forwardToolName } from '@yourtechbudstudio/fluidcast-tool-agent/schema'
 import { askNote, type AskResult, askToolName } from '@yourtechbudstudio/fluidcast-tool-ask/schema';
 
 /**
- * Without it, the voice put a result's questions on a screen and moved on with a checkpoint, so
- * the listener could not answer them. Measured on Qwen and Claude in October 2026, in the reply,
- * continue and answer reminders; dropping it from `answer` brought back a catch-all ask.
+ * Prevents the voice from dumping a result's questions onto a screen behind a `continue`
+ * checkpoint while still letting it show and walk through each question's setup, options, and
+ * recommendation in speech before asking. Kept in the reply, continue, and answer reminders
+ * (dropping it from `answer` brought back catch-all asks in the October 2026 Qwen/Claude eval).
  */
 const askEachQuestion =
-  "Never put the result's questions on a screen: ask each one in its own `text` ask, with the setup it needs, where it comes up.";
+  "Ask each of the result's questions in its own `ask` where it comes up—never list questions on a screen behind a `continue`. Before asking, briefly show and walk through the question's setup, options, and recommendation in speech.";
 
 /**
  * The evaluated reminder texts, verbatim: rewording makes them untested. `askEachQuestion` was

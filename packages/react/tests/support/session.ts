@@ -30,8 +30,9 @@ import { type FluidcastPlayerProps, WorkerFeed } from '../../src/index';
 export type ScriptedAction = Readonly<Record<string, unknown>>;
 
 export const speak = (text: string): ScriptedAction => ({ type: 'speak', speaker: 'host', text });
-export const showMarkdown = (content: string): ScriptedAction => ({
+export const showMarkdown = (content: string, title = 'Notes'): ScriptedAction => ({
   type: 'show',
+  title,
   format: 'markdown',
   content,
 });

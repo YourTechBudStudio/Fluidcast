@@ -140,7 +140,11 @@ describe('the detailed Guided Walkthrough', () => {
     assert.equal(renderedRules.length, 1 + 5 + 3);
     assert.equal(
       section(rendered, '```ts', '```\n'),
-      swap(section(evaluated, '```ts', '```\n'), evaluatedAskTypeEnd, askTypeEnd),
+      swap(
+        swap(section(evaluated, '```ts', '```\n'), evaluatedAskTypeEnd, askTypeEnd),
+        '  title?: string;',
+        '  title: string;',
+      ),
     );
     const answered =
       '<tool_result call="call_1" tool="ask">Question: Ready for the fixes?\nThe listener interrupted to say: Wait, why not just fix the database instead?</tool_result>';

@@ -251,7 +251,8 @@ export const renderEntry = (entry: ConversationEntry): string => {
       return '*(The user interrupted to say something.)*';
     case 'show': {
       const { title, format, content } = entry.input;
-      const titled = title === undefined ? '' : ` — "${title}"`;
+      const trimmed = title.trim();
+      const titled = trimmed === '' ? '' : ` — "${trimmed}"`;
       const failure = entry.status === 'failed' ? ` ${entry.failure ?? ''}` : '';
       const fence = fenceFor(content);
       return `**${showLabel[entry.status]}** (${format})${titled}:${failure}\n${fence}${format}\n${content}\n${fence}`;

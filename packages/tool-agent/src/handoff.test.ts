@@ -55,7 +55,7 @@ describe('renderHandoff', () => {
         result(['call_1'], 'forward_agent', { messages: ['Three options.'] }),
         speak('Okay, so I found three ways to handle retries here.'),
         speak('Each one puts the decision somewhere else.'),
-        toolCall('call_2', 'show', { format: 'mermaid', content: diagram }),
+        toolCall('call_2', 'show', { title: 'Retry flow', format: 'mermaid', content: diagram }),
         toolCall('call_3', 'ask', {
           kind: 'choice',
           question: 'Which retry approach should we keep?',
@@ -83,7 +83,7 @@ describe('renderHandoff', () => {
 <conversation_since_last_message>
 **Voice:** Okay, so I found three ways to handle retries here. Each one puts the decision somewhere else.
 
-**Shown to the user** (mermaid):
+**Shown to the user** (mermaid) — "Retry flow":
 \`\`\`mermaid
 ${diagram}
 \`\`\`
@@ -414,7 +414,11 @@ describe('conversationSince', () => {
 
   it('fences content one backtick longer than its longest run, and at least three', () => {
     const fenced = (content: string) =>
-      renderEntry({ kind: 'show', input: { format: 'markdown', content }, status: 'rendered' });
+      renderEntry({
+        kind: 'show',
+        input: { title: '', format: 'markdown', content },
+        status: 'rendered',
+      });
     assert.equal(
       fenced('plain `code`'),
       '**Shown to the user** (markdown):\n```markdown\nplain `code`\n```',
@@ -476,7 +480,7 @@ const window: ReadonlyArray<ConversationEntry> = [
   { kind: 'voice', speaker: undefined, text: 'Narration the skill never sees.' },
   {
     kind: 'show',
-    input: { format: 'markdown', content: 'A shown table.' },
+    input: { title: 'Options', format: 'markdown', content: 'A shown table.' },
     status: 'rendered',
   },
   question(

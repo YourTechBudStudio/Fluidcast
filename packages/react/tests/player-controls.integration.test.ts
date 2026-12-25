@@ -21,7 +21,7 @@ import { makePlayer } from '../src/playback/player';
 const line = (text: string) => ({ type: 'speak', speaker: 'host', text });
 const REPLY = JSON.stringify([
   line('A.'),
-  { type: 'show', format: 'markdown', content: '# Layers' },
+  { type: 'show', title: 'Layers', format: 'markdown', content: '# Layers' },
   { type: 'note', label: 'once' },
   line('B.'),
   line('C.'),
