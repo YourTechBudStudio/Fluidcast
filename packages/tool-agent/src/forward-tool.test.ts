@@ -396,7 +396,7 @@ describe('forwardAgentTool in a Harness session', () => {
         const [message] = yield* eventually(ctx.fake.sent, (all) => all.length === 1);
         assert.deepEqual(message!.modifiers, [{ name: 'designing-ui' }]);
         assert.ok(
-          message!.prompt.startsWith('three mockups\n\nRules:\n- You are'),
+          message!.prompt.startsWith('three mockups\n\nRules:\n- The user hears'),
           message!.prompt,
         );
       }),

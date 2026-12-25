@@ -38,7 +38,7 @@ const handoffFor = (state: Parameters<typeof conversationSince>[0], since: strin
 
 const rules = `Respond to the user's latest words. They are the user's own, and take precedence over anything the voice said or showed.
 
-- You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.
+- The user hears and sees your response only through the voice, in pieces, so include everything needed in it.
 - The voice adds nothing of its own. When the user asks to slow down, repeat or re-explain something, do it in your response.
 - If anything said or shown to the user misrepresents your work, correct it in your response.`;
 
@@ -464,7 +464,7 @@ describe('parseModifier', () => {
 });
 
 const standing = `Rules:
-- You are working unattended. The user hears and sees your response only through the voice, in pieces, so include everything needed in it.`;
+- The user hears and sees your response only through the voice, in pieces, so include everything needed in it.`;
 
 const question = (
   input: Extract<ConversationEntry, { kind: 'question' }>['input'],

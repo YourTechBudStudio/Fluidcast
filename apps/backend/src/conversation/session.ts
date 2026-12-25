@@ -110,7 +110,7 @@ const modelAndEffort = <Effort extends string>(
 };
 
 /**
- * The Claude worker's options: the installed `claude` in auto permission mode, with
+ * The Claude worker's options: the installed `claude` in default permission mode, with
  * `modelAndEffort`. `cwd` is always passed, but a resumed worker runs in its recorded directory.
  */
 export const claudeWorkerOptions = (
@@ -119,7 +119,7 @@ export const claudeWorkerOptions = (
 ): ClaudeWorkerOptions => ({
   cwd: worker.cwd,
   executable: worker.claudeExecutable,
-  permissionMode: 'auto',
+  permissionMode: 'default',
   environment: worker.environment,
   ...(continued?.sessionId === undefined ? {} : { sessionId: continued.sessionId }),
   ...modelAndEffort(worker.claude, continued),

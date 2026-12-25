@@ -2,15 +2,34 @@
  * The effectful side of a Codex worker, with the app-server transport as a parameter so it can be
  * driven by synthetic frames. Internal: the `./codex` entry builds `codexWorker` from it.
  */
-import { Effect, PubSub, Schema, Stream } from 'effect';
+import { type Cause, Effect, PubSub, Queue, Schema, Stream } from 'effect';
 
 import { ToolFault } from '@yourtechbudstudio/fluidcast-harness';
 import type { WorkerEvent } from '@yourtechbudstudio/fluidcast-tool-agent';
+import {
+  InteractionError,
+  type ApprovalOption,
+  type QuestionItem,
+  type QuestionOption,
+  type WorkerApprovalInteraction,
+  type WorkerInteractionResponse,
+  type WorkerQuestionInteraction,
+} from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
-import type { InternalMessage } from '../shared.ts';
+import type { LiveConnection } from '../live.ts';
+import { recommendedOptionLabel, type InternalMessage } from '../shared.ts';
 import type { OpenTransport } from './process.ts';
-import { ThreadResponse, type Notification } from './protocol.ts';
-import { initialize, isNotSteerable, makeRpc, type Rpc, type RpcFailure } from './rpc.ts';
+import { frameOf, ThreadResponse, type Item, type Notification } from './protocol.ts';
+import {
+  declineReply,
+  initialize,
+  isNotSteerable,
+  makeRpc,
+  type Rpc,
+  type RpcFailure,
+  type ServerRequest,
+  type ServerRequestReply,
+} from './rpc.ts';
 import { initialTurnState, step, type TrackerOutput, type TurnState } from './turn.ts';
 
 export interface ConnectOptions {
@@ -46,8 +65,166 @@ export interface WorkerConnection {
   readonly resume: string | undefined;
 }
 
-/** Auto permission mode, forced: Codex's reviewer answers approvals instead of a human. */
-const approvals = { approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' } as const;
+/** Interactive permission mode: Codex sends approval requests to the client for the user to review. */
+const approvals = { approvalPolicy: 'on-request', approvalsReviewer: 'user' } as const;
+
+const interactiveApprovalMethods: ReadonlySet<string> = new Set([
+  'item/commandExecution/requestApproval',
+  'item/fileChange/requestApproval',
+  'item/permissions/requestApproval',
+]);
+
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const stripNullFields = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(stripNullFields);
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== null && v !== undefined) {
+      out[k] = stripNullFields(v);
+    }
+  }
+  return out;
+};
+
+const formatNetworkApprovalContext = (value: unknown): string | null => {
+  if (!isRecord(value)) return null;
+  const host = typeof value['host'] === 'string' && value['host'].length > 0 ? value['host'] : null;
+  const protocol =
+    typeof value['protocol'] === 'string' && value['protocol'].length > 0
+      ? value['protocol']
+      : null;
+  if (host === null) return null;
+  return protocol !== null ? `Network access: ${protocol}://${host}` : `Network access: ${host}`;
+};
+
+const formatFileChanges = (changes: Item['changes']): string | null => {
+  if (!Array.isArray(changes) || changes.length === 0) return null;
+  return changes
+    .map((change) => {
+      const kind = change.kind?.type;
+      const movePath = change.kind?.move_path;
+      const target =
+        typeof movePath === 'string' && movePath.length > 0
+          ? `${change.path} → ${movePath}`
+          : change.path;
+      const header = kind ? `[${kind}] ${target}` : target;
+      return change.diff ? `${header}\n${change.diff}` : header;
+    })
+    .join('\n\n');
+};
+
+/** Maps a Codex blocking approval server request to a `WorkerApprovalInteraction`. */
+export const mapCodexApprovalRequest = (
+  requestId: string,
+  method: string,
+  params: unknown,
+  fileChanges?: Item['changes'],
+  nowMs = Date.now(),
+): WorkerApprovalInteraction => {
+  const rec = isRecord(params) ? params : {};
+  const isCommand = method === 'item/commandExecution/requestApproval';
+  const isFileChange = method === 'item/fileChange/requestApproval';
+  const isWriteStdin = isCommand && rec['kind'] === 'writeStdin';
+  const toolName = isCommand ? 'commandExecution' : isFileChange ? 'fileChange' : 'permissions';
+  const command =
+    typeof rec['command'] === 'string'
+      ? rec['command']
+      : Array.isArray(rec['command'])
+        ? rec['command'].map(String).join(' ')
+        : null;
+  const cwd = typeof rec['cwd'] === 'string' ? rec['cwd'] : null;
+  const reason = typeof rec['reason'] === 'string' ? rec['reason'] : null;
+  const networkSummary = isCommand
+    ? formatNetworkApprovalContext(rec['networkApprovalContext'])
+    : null;
+  const grantRoot =
+    isFileChange && typeof rec['grantRoot'] === 'string' && rec['grantRoot'].length > 0
+      ? `Allow writes under: ${rec['grantRoot']}`
+      : null;
+  const changesSummary = isFileChange ? formatFileChanges(fileChanges) : null;
+  const permissionsSummary =
+    toolName === 'permissions' && isRecord(rec['permissions'])
+      ? JSON.stringify(rec['permissions'], null, 2)
+      : null;
+  const detail =
+    [reason, networkSummary, grantRoot, changesSummary, permissionsSummary]
+      .filter((s): s is string => s !== null && s.length > 0)
+      .join('\n\n') || null;
+  const options: Array<ApprovalOption> = [
+    { id: 'accept', label: 'Allow once', kind: 'allow_once', shortcutDigit: 1 },
+    { id: 'acceptForSession', label: 'Always allow', kind: 'allow_always', shortcutDigit: 2 },
+    { id: 'decline', label: 'Deny', kind: 'deny', shortcutDigit: 3 },
+  ];
+  return {
+    kind: 'approval',
+    requestId,
+    toolName,
+    title: isWriteStdin
+      ? 'Codex wants to send input to a running command'
+      : isCommand
+        ? 'Codex wants to run a command'
+        : isFileChange
+          ? 'Codex wants to edit files'
+          : 'Codex requests additional permissions',
+    command,
+    cwd,
+    detail,
+    options,
+    requestedAt: nowMs,
+  };
+};
+
+/** Maps a Codex blocking `item/tool/requestUserInput` server request to a `WorkerQuestionInteraction`. */
+export const mapCodexBlockingQuestion = (
+  requestId: string,
+  params: unknown,
+  nowMs = Date.now(),
+): WorkerQuestionInteraction => {
+  const rec = isRecord(params) ? params : {};
+  const toolUseId = typeof rec['itemId'] === 'string' ? rec['itemId'] : null;
+  const rawQuestions = Array.isArray(rec['questions']) ? rec['questions'] : [];
+  const questions: Array<QuestionItem> = rawQuestions.map((raw, idx) => {
+    const q = isRecord(raw) ? raw : {};
+    const id = typeof q['id'] === 'string' ? q['id'] : `q${idx + 1}`;
+    const header =
+      typeof q['header'] === 'string' && q['header'].length > 0 ? q['header'] : `Q${idx + 1}`;
+    const question = typeof q['question'] === 'string' ? q['question'] : `Question ${idx + 1}`;
+    const rawOptions = Array.isArray(q['options']) ? q['options'] : [];
+    const options: Array<QuestionOption> = rawOptions.map((opt, oIdx) => {
+      const o = isRecord(opt) ? opt : {};
+      const label = typeof o['label'] === 'string' ? o['label'] : `Option ${oIdx + 1}`;
+      const description = typeof o['description'] === 'string' ? o['description'] : null;
+      return { id: label, ...recommendedOptionLabel(label), description };
+    });
+    return {
+      id,
+      tabLabel: header,
+      question,
+      multiSelect: false,
+      allowCustomAnswer: q['isOther'] === true || options.length === 0,
+      isSecret: q['isSecret'] === true,
+      options,
+    };
+  });
+  return {
+    kind: 'question',
+    requestId,
+    toolUseId,
+    title: questions[0]?.tabLabel ?? 'Codex has a question',
+    questions,
+    requestedAt: nowMs,
+  };
+};
+
+interface PendingBlockingServerRequest {
+  readonly kind: 'approval' | 'question';
+  readonly method: string;
+  readonly requestedPermissions?: unknown;
+  readonly respond: (reply: ServerRequestReply) => Effect.Effect<void>;
+}
 
 /** The request that opens the worker's thread: a new one, or the stored one without a model. */
 export const threadRequest = (
@@ -154,15 +331,92 @@ export const runTracker = (
  */
 export const connectWith =
   (open: OpenTransport, options: ConnectOptions) =>
-  (
-    worker: WorkerConnection,
-    input: Stream.Stream<InternalMessage>,
-  ): Stream.Stream<WorkerEvent, ToolFault> =>
-    Stream.unwrap(
+  (worker: WorkerConnection, input: Stream.Stream<InternalMessage>): LiveConnection => {
+    const blockingRequests = new Map<string, PendingBlockingServerRequest>();
+    const fileChangesByItemId = new Map<string, Item['changes']>();
+    let sideQueue: Queue.Queue<WorkerEvent, Cause.Done> | undefined;
+
+    const emitSideEvent = (event: WorkerEvent): Effect.Effect<void> =>
+      sideQueue === undefined ? Effect.void : Queue.offer(sideQueue, event).pipe(Effect.asVoid);
+
+    const onServerRequest = (req: ServerRequest): Effect.Effect<boolean> =>
       Effect.gen(function* () {
+        const requestId = String(req.id);
+        if (interactiveApprovalMethods.has(req.method)) {
+          const rec = isRecord(req.params) ? req.params : {};
+          const itemId = typeof rec['itemId'] === 'string' ? rec['itemId'] : undefined;
+          const fileChanges = itemId !== undefined ? fileChangesByItemId.get(itemId) : undefined;
+          const interaction = mapCodexApprovalRequest(
+            requestId,
+            req.method,
+            req.params,
+            fileChanges,
+          );
+          blockingRequests.set(requestId, {
+            kind: 'approval',
+            method: req.method,
+            ...(req.method === 'item/permissions/requestApproval'
+              ? { requestedPermissions: isRecord(rec['permissions']) ? rec['permissions'] : {} }
+              : {}),
+            respond: req.respond,
+          });
+          yield* emitSideEvent({ _tag: 'InteractionRequested', interaction });
+          return true;
+        }
+        if (req.method === 'item/tool/requestUserInput') {
+          const interaction = mapCodexBlockingQuestion(requestId, req.params);
+          blockingRequests.set(requestId, {
+            kind: 'question',
+            method: req.method,
+            respond: req.respond,
+          });
+          yield* emitSideEvent({ _tag: 'InteractionRequested', interaction });
+          return true;
+        }
+        return false;
+      });
+
+    const events = Stream.unwrap(
+      Effect.gen(function* () {
+        const sideEvents = yield* Queue.unbounded<WorkerEvent, Cause.Done>();
+        sideQueue = sideEvents;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            blockingRequests.clear();
+            fileChangesByItemId.clear();
+            sideQueue = undefined;
+          }).pipe(Effect.andThen(Queue.end(sideEvents)), Effect.asVoid),
+        );
+
         const startup = () => new ToolFault({ reason: 'CodexStartup' });
         const transport = yield* open.pipe(Effect.mapError(startup));
-        const rpc = yield* makeRpc(transport);
+        const onNotification = (notification: Notification): Effect.Effect<void> => {
+          const frame = frameOf(notification.method, notification.params);
+          if (frame?._tag === 'ItemStarted' && frame.item.type === 'fileChange') {
+            fileChangesByItemId.set(frame.item.id, frame.item.changes);
+          } else if (frame?._tag === 'ItemCompleted' && frame.item.type === 'fileChange') {
+            fileChangesByItemId.delete(frame.item.id);
+          }
+          return Effect.void;
+        };
+        const rpc = yield* makeRpc(transport, { onServerRequest, onNotification });
+        // Registered after `open` and `makeRpc` so LIFO teardown declines open requests while the
+        // transport is still writable.
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            const pending = [...blockingRequests.values()];
+            blockingRequests.clear();
+            for (const req of pending) {
+              yield* req
+                .respond(
+                  req.method === 'item/permissions/requestApproval'
+                    ? { result: { permissions: {}, scope: 'turn' } }
+                    : declineReply(req.method),
+                )
+                .pipe(Effect.catch(() => Effect.void));
+            }
+          }),
+        );
         const [method, params] = threadRequest(options, worker);
         const { thread } = yield* initialize(rpc).pipe(
           Effect.andThen(rpc.request(method, params)),
@@ -177,14 +431,76 @@ export const connectWith =
           ),
         ).pipe(Stream.drain);
         const exited = new ToolFault({ reason: 'CodexExited' });
-        const frames = Stream.merge(
-          rpc.notifications.pipe(Stream.concat(Stream.fail(exited))),
-          sending,
+        const notifications = rpc.notifications.pipe(
+          Stream.tap((notification) => {
+            const frame = frameOf(notification.method, notification.params);
+            if (frame?._tag !== 'ServerRequestResolved') return Effect.void;
+            if (!blockingRequests.delete(frame.requestId)) return Effect.void;
+            return emitSideEvent({ _tag: 'InteractionResolved', requestId: frame.requestId });
+          }),
+          Stream.concat(Stream.fail(exited)),
         );
+        const frames = Stream.merge(notifications, sending);
         const started: Stream.Stream<WorkerEvent> =
           worker.resume === undefined
             ? Stream.make({ _tag: 'SessionStarted', sessionId: thread.id })
             : Stream.empty;
-        return Stream.concat(started, runTracker(frames, initialTurnState(thread.id), completions));
+        const tracked = Stream.concat(
+          started,
+          runTracker(frames, initialTurnState(thread.id), completions),
+        );
+        return Stream.merge(tracked, Stream.fromQueue(sideEvents));
       }),
     );
+
+    const respondToPrompt = (
+      requestId: string,
+      response: WorkerInteractionResponse,
+    ): Effect.Effect<void, InteractionError | ToolFault> =>
+      Effect.gen(function* () {
+        const blocking = blockingRequests.get(requestId);
+        if (blocking === undefined) {
+          return yield* Effect.fail(new InteractionError({ reason: 'StaleRequest' }));
+        }
+        if (response.kind !== blocking.kind) {
+          return yield* Effect.fail(new InteractionError({ reason: 'InvalidResponse' }));
+        }
+        if (response.kind === 'approval') {
+          if (
+            response.optionId !== 'accept' &&
+            response.optionId !== 'acceptForSession' &&
+            response.optionId !== 'decline'
+          ) {
+            return yield* Effect.fail(new InteractionError({ reason: 'InvalidResponse' }));
+          }
+          blockingRequests.delete(requestId);
+          if (blocking.method === 'item/permissions/requestApproval') {
+            const granted =
+              response.optionId === 'accept' || response.optionId === 'acceptForSession';
+            const scope = response.optionId === 'acceptForSession' ? 'session' : 'turn';
+            yield* blocking.respond({
+              result: {
+                permissions: granted ? stripNullFields(blocking.requestedPermissions ?? {}) : {},
+                scope,
+              },
+            });
+          } else {
+            yield* blocking.respond({ result: { decision: response.optionId } });
+          }
+          yield* emitSideEvent({ _tag: 'InteractionResolved', requestId });
+          return;
+        }
+
+        blockingRequests.delete(requestId);
+        const answersObj: Record<string, { readonly answers: ReadonlyArray<string> }> = {};
+        if (!response.cancelled) {
+          for (const [k, v] of Object.entries(response.answers)) {
+            answersObj[k] = { answers: v };
+          }
+        }
+        yield* blocking.respond({ result: { answers: answersObj } });
+        yield* emitSideEvent({ _tag: 'InteractionResolved', requestId });
+      });
+
+    return { events, respondToPrompt };
+  };

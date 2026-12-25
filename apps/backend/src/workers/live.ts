@@ -16,13 +16,25 @@ import type {
   WorkerObservation,
   WorkerSnapshot,
 } from '@yourtechbudstudio/fluidcast-tool-agent';
-import type {
-  Modifier,
-  Skill,
-  SkillsUnavailable,
+import {
+  InteractionError,
+  type Modifier,
+  type Skill,
+  type SkillsUnavailable,
+  type WorkerInteraction,
+  type WorkerInteractionResponse,
 } from '@yourtechbudstudio/fluidcast-tool-agent/schema';
 
 import type { InternalMessage } from './shared.ts';
+
+/** One live worker connection: its event stream and optional prompt responder. */
+export interface LiveConnection {
+  readonly events: Stream.Stream<WorkerEvent, ToolFault>;
+  readonly respondToPrompt?: (
+    requestId: string,
+    response: WorkerInteractionResponse,
+  ) => Effect.Effect<void, InteractionError | ToolFault>;
+}
 
 export interface LiveWorkerConfig {
   /** The initial native session ID, or `null` for a fresh worker. */
@@ -32,9 +44,7 @@ export interface LiveWorkerConfig {
   /** Formats a prompt and its structured modifiers into agent-native message text. */
   readonly composeMessage: (prompt: string, modifiers: ReadonlyArray<Modifier>) => string;
   /** Runs one worker process over `input` for as long as the stream is consumed. */
-  readonly connect: (
-    input: Stream.Stream<InternalMessage>,
-  ) => Stream.Stream<WorkerEvent, ToolFault>;
+  readonly connect: (input: Stream.Stream<InternalMessage>) => LiveConnection;
   /** Lists the skills this worker can be sent as modifiers. */
   readonly skills: Effect.Effect<ReadonlyArray<Skill>, SkillsUnavailable>;
 }
@@ -45,9 +55,12 @@ interface LiveState {
   sessionId: string | null;
   busy: boolean;
   backgroundTasks: number;
+  activeInteraction: WorkerInteraction | null;
+  interactionQueue: Array<WorkerInteraction>;
   history: Array<WorkerEntry>;
   fault: ToolFault | undefined;
   connected: boolean;
+  responder: LiveConnection['respondToPrompt'];
   readonly subscribers: Set<Subscriber>;
 }
 
@@ -69,9 +82,12 @@ export const makeLiveWorker = (
       sessionId: config.sessionId,
       busy: false,
       backgroundTasks: 0,
+      activeInteraction: null,
+      interactionQueue: [],
       history: [...config.history],
       fault: undefined,
       connected: false,
+      responder: undefined,
       subscribers: new Set(),
     };
 
@@ -100,6 +116,52 @@ export const makeLiveWorker = (
             case 'Settled':
               state.busy = false;
               break;
+            case 'InteractionRequested': {
+              const { interaction } = event;
+              if (
+                state.activeInteraction?.requestId === interaction.requestId ||
+                state.interactionQueue.some((queued) => queued.requestId === interaction.requestId)
+              ) {
+                return;
+              }
+              if (state.activeInteraction === null) {
+                state.activeInteraction = interaction;
+                yield* broadcast(event);
+              } else {
+                state.interactionQueue = [...state.interactionQueue, interaction];
+                yield* broadcast({
+                  _tag: 'InteractionQueueChanged',
+                  waiting: state.interactionQueue.length,
+                });
+              }
+              return;
+            }
+            case 'InteractionResolved': {
+              if (state.activeInteraction?.requestId === event.requestId) {
+                const [next, ...rest] = state.interactionQueue;
+                state.activeInteraction = next ?? null;
+                state.interactionQueue = rest;
+                yield* broadcast(event);
+                if (next !== undefined) {
+                  yield* broadcast({ _tag: 'InteractionRequested', interaction: next });
+                  yield* broadcast({ _tag: 'InteractionQueueChanged', waiting: rest.length });
+                }
+                return;
+              }
+              const filtered = state.interactionQueue.filter(
+                (queued) => queued.requestId !== event.requestId,
+              );
+              if (filtered.length !== state.interactionQueue.length) {
+                state.interactionQueue = filtered;
+                yield* broadcast({
+                  _tag: 'InteractionQueueChanged',
+                  waiting: filtered.length,
+                });
+              }
+              return;
+            }
+            case 'InteractionQueueChanged':
+              return;
           }
           yield* broadcast(event);
         }),
@@ -112,6 +174,9 @@ export const makeLiveWorker = (
           state.fault = fault;
           state.busy = false;
           state.backgroundTasks = 0;
+          state.activeInteraction = null;
+          state.interactionQueue = [];
+          state.responder = undefined;
           const subscribers = [...state.subscribers];
           state.subscribers.clear();
           yield* Effect.forEach(subscribers, (queue) => Queue.fail(queue, fault), {
@@ -123,7 +188,9 @@ export const makeLiveWorker = (
     const ensureConnected = Effect.gen(function* () {
       if (state.connected) return;
       state.connected = true;
-      yield* config.connect(Stream.fromQueue(inbox)).pipe(
+      const connection = config.connect(Stream.fromQueue(inbox));
+      state.responder = connection.respondToPrompt;
+      yield* connection.events.pipe(
         Stream.runForEach(handleEvent),
         // A live worker connection must not end on its own; teardown interrupts the fiber,
         // skipping both `andThen` and `catchDefect`.
@@ -137,6 +204,9 @@ export const makeLiveWorker = (
     yield* Effect.addFinalizer(() =>
       lock.withPermits(1)(
         Effect.gen(function* () {
+          state.activeInteraction = null;
+          state.interactionQueue = [];
+          state.responder = undefined;
           yield* Queue.end(inbox);
           const subscribers = [...state.subscribers];
           state.subscribers.clear();
@@ -159,6 +229,8 @@ export const makeLiveWorker = (
               busy: state.busy,
               backgroundTasks: state.backgroundTasks,
               history: [...state.history],
+              activeInteraction: state.activeInteraction,
+              waitingInteractions: state.interactionQueue.length,
             };
             state.subscribers.add(queue);
             return { _tag: 'Subscribed' as const, snapshot };
@@ -201,9 +273,43 @@ export const makeLiveWorker = (
         );
       });
 
+    const respondToPrompt = (
+      requestId: string,
+      response: WorkerInteractionResponse,
+    ): Effect.Effect<void, InteractionError | ToolFault> =>
+      Effect.gen(function* () {
+        const responder = yield* lock.withPermits(1)(
+          Effect.gen(function* () {
+            if (state.fault !== undefined) {
+              return yield* Effect.fail(new InteractionError({ reason: 'StaleRequest' }));
+            }
+            const active = state.activeInteraction;
+            if (!state.connected || active === null || active.requestId !== requestId) {
+              return yield* Effect.fail(new InteractionError({ reason: 'StaleRequest' }));
+            }
+            if (state.responder === undefined) {
+              return yield* Effect.fail(new InteractionError({ reason: 'Unsupported' }));
+            }
+            if (response.kind !== active.kind) {
+              return yield* Effect.fail(new InteractionError({ reason: 'InvalidResponse' }));
+            }
+            if (
+              active.kind === 'approval' &&
+              response.kind === 'approval' &&
+              !active.options.some((option) => option.id === response.optionId)
+            ) {
+              return yield* Effect.fail(new InteractionError({ reason: 'InvalidResponse' }));
+            }
+            return state.responder;
+          }),
+        );
+        yield* responder(requestId, response);
+      });
+
     return {
       observe,
       send,
       skills: config.skills,
+      respondToPrompt,
     };
   });
